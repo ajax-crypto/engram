@@ -57,6 +57,32 @@ struct has_pmr : std::false_type {};
 template <typename T>
 struct has_pmr<T, std::void_t<decltype(std::declval<T&>().get_pmr_resource())>> : std::true_type {};
 
+// The metadata-backed surface: the iterators and the untyped pop().
+template <typename T, typename = void>
+struct has_iterator : std::false_type {};
+template <typename T>
+struct has_iterator<T, std::void_t<decltype(std::declval<T&>().iterator())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_untyped_pop : std::false_type {};
+template <typename T>
+struct has_untyped_pop<T, std::void_t<decltype(std::declval<T&>().pop())>> : std::true_type {};
+
+// Metadata headers are on by default and only ENGRAM_DISABLE_METADATA / ENGRAM_MINIMAL turn them off.
+#if defined(ENGRAM_MINIMAL) || defined(ENGRAM_DISABLE_METADATA)
+#ifdef ENGRAM_ENABLE_METADATA
+#error "ENGRAM_DISABLE_METADATA / ENGRAM_MINIMAL must leave ENGRAM_ENABLE_METADATA undefined"
+#endif
+static_assert(!has_iterator<arena>::value, "without metadata there is nothing to iterate");
+static_assert(!has_untyped_pop<arena>::value, "without metadata there is no untyped pop()");
+#else
+#ifndef ENGRAM_ENABLE_METADATA
+#error "the metadata headers have to be on by default"
+#endif
+static_assert(has_iterator<arena>::value, "metadata provides arena::iterator()");
+static_assert(has_untyped_pop<arena>::value, "metadata provides the untyped arena::pop()");
+#endif
+
 static_assert(!has_save<arena>::value, "ENGRAM_DISABLE_SAVE_RESTORE must remove arena::save");
 static_assert(!has_restore<arena>::value, "ENGRAM_DISABLE_SAVE_RESTORE must remove arena::restore");
 static_assert(!has_save_depth<arena>::value, "ENGRAM_DISABLE_SAVE_RESTORE must remove arena::save_depth");
@@ -74,8 +100,8 @@ static_assert(!has_pmr<arena>::value, "ENGRAM_MINIMAL implies ENGRAM_DISABLE_PMR
 #ifndef ENGRAM_MASK_EXCEPTIONS
 #error "ENGRAM_MINIMAL must define ENGRAM_MASK_EXCEPTIONS"
 #endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-#error "ENGRAM_MINIMAL must switch ENGRAM_TRACK_TYPE_SIZE off"
+#ifdef ENGRAM_ENABLE_METADATA
+#error "ENGRAM_MINIMAL must switch ENGRAM_ENABLE_METADATA off"
 #endif
 
 // One native GPU backend per platform survives; everything else is gone.
@@ -143,7 +169,8 @@ TEST(TrimmedProfile, PushAndPopStillWork)
     auto& value = a.push<Tracked>(5);
     LONGS_EQUAL(5, value.value);
     LONGS_EQUAL(1, Tracked::constructed);
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(Tracked)), a.used());
+    // At least the payload; the default metadata header comes on top of it.
+    CHECK_TRUE(a.used() >= aligned(sizeof(Tracked)));
 
     a.pop<Tracked>();
 
@@ -215,7 +242,7 @@ TEST(TrimmedProfile, MovesStillTransferOwnership)
     auto moved = std::move(source);
 
     CHECK_TRUE(moved.is_valid());
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), moved.used());
+    CHECK_TRUE(moved.used() >= aligned(sizeof(int)));
     CHECK_FALSE(source.is_valid());
 }
 

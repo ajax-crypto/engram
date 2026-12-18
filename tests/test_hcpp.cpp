@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <typeinfo>
 #include <vector>
 
 #include <CppUTest/CommandLineTestRunner.h>
@@ -39,6 +40,70 @@ constexpr std::size_t kGuardSz = 4;
 #else
 constexpr std::size_t kGuardSz = 0;
 #endif
+
+// With the metadata headers on (the default) every push is preceded by a header whose
+// size follows from the documented layout: 4 bytes of size/flags, the payload-size and
+// previous-offset fields, 8 user bytes, then the array count, destructor thunk and
+// type name when they apply, padded to the maximum alignment. Without them it is 0, so
+// the footprint helpers below are right in both configurations.
+#ifdef ENGRAM_ENABLE_METADATA
+template <typename T>
+std::size_t header_bytes(bool array)
+{
+    std::size_t n = 4 + 2 * ENGRAM_METADATA_SIZE_BYTES + 8;
+    if (array)
+        n += ENGRAM_METADATA_SIZE_BYTES;
+    if (!std::is_trivially_destructible_v<T>)
+        n += 8;
+#ifdef ENGRAM_HAS_RTTI
+    n += std::strlen(typeid(T).name()) + 1;
+#endif
+    return aligned(n);
+}
+#else
+template <typename T>
+std::size_t header_bytes(bool) { return 0; }
+#endif
+
+// Bytes the arena's offset advances by for push<T>().
+template <typename T>
+std::size_t footprint()
+{
+    return header_bytes<T>(false) + aligned(sizeof(T));
+}
+
+// ...for push_array<T>(count), canary included.
+template <typename T>
+std::size_t footprint(std::size_t count)
+{
+    return header_bytes<T>(true) + aligned(count * sizeof(T) + kGuardSz);
+}
+
+// ...for push_string of `length` characters (terminator and canary included).
+std::size_t string_footprint(std::size_t length)
+{
+    return header_bytes<char>(true) + aligned((length + 1) + kGuardSz);
+}
+
+// Header and canary overhead of a byte-array push.
+std::size_t filler_overhead()
+{
+    return header_bytes<std::byte>(true) + kGuardSz;
+}
+
+// Pushes one byte array that takes exactly `bytes` of the arena, header and canary
+// included. `bytes` has to be a multiple of the maximum alignment and exceed
+// filler_overhead(), so it can be used to fill a region of that size exactly.
+std::span<std::byte> push_filler(arena& a, std::size_t bytes)
+{
+    return a.push_array<std::byte>(bytes - filler_overhead());
+}
+
+// A region that takes one filler of kAlign * 2 payload bytes, whatever the header costs.
+std::size_t filler_region()
+{
+    return aligned(filler_overhead() + kAlign * 2);
+}
 
 struct Tracked
 {
@@ -210,7 +275,7 @@ TEST(Creation, MovedArenaKeepsItsStorage)
     CHECK_TRUE(moved.is_valid());
     POINTERS_EQUAL(base, moved.data().data());
     UNSIGNED_LONGS_EQUAL(1u << 14, moved.capacity());
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), moved.used());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(), moved.used());
     CHECK_FALSE(source.is_valid());
 }
 
@@ -290,7 +355,7 @@ TEST(Creation, StackArenasAreIndependentPerScope)
     }
 
     LONGS_EQUAL(1, outer_value);
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), outer.used());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(), outer.used());
 }
 
 TEST(Creation, CreateRejectsTheStackSource)
@@ -415,8 +480,8 @@ TEST(Allocation, PushAdvancesTheOffsetByAnAlignedAmount)
     auto& value = a.push<int>(42);
 
     LONGS_EQUAL(42, value);
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), a.used());
-    UNSIGNED_LONGS_EQUAL(a.capacity() - aligned(sizeof(int)), a.remaining());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(), a.used());
+    UNSIGNED_LONGS_EQUAL(a.capacity() - footprint<int>(), a.remaining());
     CHECK_FALSE(a.empty());
 }
 
@@ -438,7 +503,7 @@ TEST(Allocation, PopRunsTheDestructorAndRewinds)
     auto& value = a.push<Tracked>(5);
     LONGS_EQUAL(5, value.value);
     LONGS_EQUAL(1, Tracked::constructed);
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(Tracked)), a.used());
+    UNSIGNED_LONGS_EQUAL(footprint<Tracked>(), a.used());
 
     a.pop<Tracked>();
 
@@ -470,8 +535,8 @@ TEST(Allocation, PushArrayIsContiguousAndRewindsExactly)
     auto span = a.push_array<int>(64);
 
     UNSIGNED_LONGS_EQUAL(64u, span.size());
-    UNSIGNED_LONGS_EQUAL(aligned(64 * sizeof(int) + kGuardSz), a.used());
-    POINTERS_EQUAL(a.data().data(), reinterpret_cast<std::byte*>(span.data()));
+    UNSIGNED_LONGS_EQUAL(footprint<int>(64), a.used());
+    POINTERS_EQUAL(a.data().data() + header_bytes<int>(true), reinterpret_cast<std::byte*>(span.data()));
 
     a.pop_array<int>(64);
 
@@ -486,7 +551,7 @@ TEST(Allocation, PushStringCopiesAndNulTerminates)
 
     UNSIGNED_LONGS_EQUAL(6u, view.size());
     STRCMP_EQUAL("engram", view.data());
-    UNSIGNED_LONGS_EQUAL(aligned(7 + kGuardSz), a.used());
+    UNSIGNED_LONGS_EQUAL(string_footprint(6), a.used());
 
     a.pop_string(view);
 
@@ -525,8 +590,8 @@ TEST(Allocation, LifoOrderRestoresTheOffsetStepByStep)
 
 TEST(Allocation, ExhaustedArenaReturnsAnEmptySpan)
 {
-    alignas(std::max_align_t) unsigned char storage[aligned(128 + kGuardSz)];
-    auto a = arena::adopt(storage, sizeof(storage));
+    alignas(std::max_align_t) unsigned char storage[1024];
+    auto a = arena::adopt(storage, footprint<std::byte>(128));
 
     auto ok = a.push_array<std::byte>(128);
     UNSIGNED_LONGS_EQUAL(128u, ok.size());
@@ -535,7 +600,7 @@ TEST(Allocation, ExhaustedArenaReturnsAnEmptySpan)
     auto overflow = a.push_array<std::byte>(1);
     CHECK_TRUE(overflow.empty());
     LONGS_EQUAL((long)arena_error::alloc_failed, (long)a.error());
-    UNSIGNED_LONGS_EQUAL(aligned(128 + kGuardSz), a.used());
+    UNSIGNED_LONGS_EQUAL(footprint<std::byte>(128), a.used());
 }
 
 TEST(Allocation, EveryPushIsCountedAndEveryPopUncountsIt)
@@ -704,7 +769,7 @@ TEST(Slice, DoesNotDisturbTheParentOffset)
     (void)span;
 
     UNSIGNED_LONGS_EQUAL(used, parent.used());
-    UNSIGNED_LONGS_EQUAL(aligned(16 * sizeof(int) + kGuardSz), sub.used());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(16), sub.used());
 }
 
 TEST(Slice, IsZeroedByDefault)
@@ -743,7 +808,7 @@ TEST(Slice, DestroyingItLeavesTheParentIntact)
 
     CHECK_TRUE(parent.is_valid());
     LONGS_EQUAL(99, anchor);
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), parent.used());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(), parent.used());
 }
 
 TEST(Slice, SiblingsAreIndependent)
@@ -759,8 +824,8 @@ TEST(Slice, SiblingsAreIndependent)
     std::memset(ls.data(), 0x11, ls.size());
     std::memset(rs.data(), 0x22, rs.size());
 
-    UNSIGNED_LONGS_EQUAL(aligned(64 + kGuardSz), left.used());
-    UNSIGNED_LONGS_EQUAL(aligned(128 + kGuardSz), right.used());
+    UNSIGNED_LONGS_EQUAL(footprint<std::byte>(64), left.used());
+    UNSIGNED_LONGS_EQUAL(footprint<std::byte>(128), right.used());
     CHECK_TRUE(all_equal(ls.data(), ls.size(), 0x11));
     CHECK_TRUE(all_equal(rs.data(), rs.size(), 0x22));
 }
@@ -780,10 +845,12 @@ TEST(Slice, AvoidFalseSharingReservesSizePlusPadInTheParent)
     auto parent = arena::heap(4096);
 
     auto guarded = parent.slice(0, 512, flags::avoid_false_sharing);
-    auto next = parent.slice(512 + ENGRAM_FALSE_SHARING_PAD, 64);
+    auto next = parent.slice(512 + ENGRAM_FALSE_SHARING_PAD, 256);
 
-    auto gs = guarded.push_array<std::byte>(guarded.capacity() - kGuardSz);
-    auto ns = next.push_array<std::byte>(64 - kGuardSz);
+    // Leave room for the header and the canary, so each push exactly fills its slice.
+    const auto overhead = header_bytes<std::byte>(true) + kGuardSz;
+    auto gs = guarded.push_array<std::byte>(guarded.capacity() - overhead);
+    auto ns = next.push_array<std::byte>(next.capacity() - overhead);
 
     // The pad keeps `next`'s storage ENGRAM_FALSE_SHARING_PAD bytes away from
     // whatever `guarded` actually uses.
@@ -820,7 +887,7 @@ TEST(Slice, ChildFunctionReturnsALargeArrayThroughASliceToItsParent)
     auto values = fill_squares_via_slice(sub, count);
 
     // The child's own scratch is gone, but its return value survived.
-    UNSIGNED_LONGS_EQUAL(aligned(count * sizeof(int)), sub.used());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(count), sub.used());
     UNSIGNED_LONGS_EQUAL(count, values.size());
     for (std::size_t i = 0; i < count; ++i)
         LONGS_EQUAL((long)(i * i), (long)values[i]);
@@ -828,7 +895,7 @@ TEST(Slice, ChildFunctionReturnsALargeArrayThroughASliceToItsParent)
     // The parent reads the data back through the slice it handed the child.
     CHECK_TRUE(parent.contains(values.data()));
     CHECK_TRUE(sub.contains(values.data()));
-    POINTERS_EQUAL(sub.data().data(), values.data());
+    POINTERS_EQUAL(sub.data().data() + header_bytes<int>(true), values.data());
 }
 
 // ---------------------------------------------------------------------------
@@ -955,29 +1022,32 @@ TEST_GROUP(Growth)
 
 TEST(Growth, WithoutExpandExhaustionFailsOutright)
 {
-    auto a = arena::create(memory_source::heap, kAlign * 2, flags::none);
+    const auto step = footprint<std::byte>(kAlign);
+    auto a = arena::create(memory_source::heap, step * 2, flags::none);
 
     auto first = a.push_array<std::byte>(kAlign);
     auto second = a.push_array<std::byte>(kAlign);
-    (void)first; (void)second;
+    CHECK_FALSE(first.empty());
+    CHECK_FALSE(second.empty());
 
     auto overflow = a.push_array<std::byte>(1);
 
     CHECK_TRUE(overflow.empty());
     LONGS_EQUAL((long)arena_error::alloc_failed, (long)a.error());
-    UNSIGNED_LONGS_EQUAL(kAlign * 2, a.capacity());
+    UNSIGNED_LONGS_EQUAL(step * 2, a.capacity());
 }
 
 TEST(Growth, ExpandGrowsCapacityByAnotherRegionWhenFull)
 {
-    auto a = arena::create(memory_source::heap, kAlign * 2, flags::expand);
+    const auto step = footprint<std::byte>(kAlign);
+    auto a = arena::create(memory_source::heap, step * 2, flags::expand);
     CHECK_TRUE(a.is_valid());
-    UNSIGNED_LONGS_EQUAL(kAlign * 2, a.capacity());
+    UNSIGNED_LONGS_EQUAL(step * 2, a.capacity());
 
     auto first = a.push_array<std::byte>(kAlign);
     auto second = a.push_array<std::byte>(kAlign);
     (void)first; (void)second;
-    UNSIGNED_LONGS_EQUAL(kAlign * 2, a.used());
+    UNSIGNED_LONGS_EQUAL(step * 2, a.used());
 
     // The region is exactly full; this grows a same-sized second region instead
     // of failing.
@@ -985,35 +1055,38 @@ TEST(Growth, ExpandGrowsCapacityByAnotherRegionWhenFull)
 
     LONGS_EQUAL(7, value);
     LONGS_EQUAL((long)arena_error::no_error, (long)a.error());
-    UNSIGNED_LONGS_EQUAL(kAlign * 4, a.capacity());
-    UNSIGNED_LONGS_EQUAL(kAlign * 3, a.used());
+    UNSIGNED_LONGS_EQUAL(step * 4, a.capacity());
+    UNSIGNED_LONGS_EQUAL(step * 2 + footprint<int>(), a.used());
 }
 
 TEST(Growth, GrowthIsTriggeredEvenWhenTheTailIsOnlyPartiallyFull)
 {
-    // Leftover room smaller than one quantum still has to grow rather than
+    // Leftover room smaller than the next push still has to grow rather than
     // silently fail or corrupt the next region.
-    auto regionSize = kAlign + (kAlign / 2);
+    const auto first_cost = footprint<std::byte>(1);
+    const auto second_cost = footprint<std::byte>();
+    auto regionSize = (first_cost > second_cost ? first_cost : second_cost) + (kAlign / 2);
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
     auto first = a.push_array<std::byte>(1);
     (void)first;
-    UNSIGNED_LONGS_EQUAL(kAlign, a.used());
+    UNSIGNED_LONGS_EQUAL(first_cost, a.used());
     UNSIGNED_LONGS_EQUAL(regionSize, a.capacity());
 
     auto& value = a.push<std::byte>(std::byte{ 9 });
     (void)value;
 
     UNSIGNED_LONGS_EQUAL(regionSize * 2, a.capacity());
-    UNSIGNED_LONGS_EQUAL(kAlign * 2, a.used());
+    UNSIGNED_LONGS_EQUAL(first_cost + second_cost, a.used());
 
-    // Neither region's leftover half-quantum is ever reclaimed by later pushes.
+    // Neither region's leftover is ever reclaimed by later pushes.
     CHECK_TRUE(a.used() < a.capacity());
 }
 
 TEST(Growth, PopUnwindsBackAcrossARegionBoundaryToEmpty)
 {
-    auto regionSize = kAlign * 2;
+    const auto step = footprint<int>();
+    auto regionSize = step * 2;
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
     a.push<int>(1);
@@ -1021,7 +1094,7 @@ TEST(Growth, PopUnwindsBackAcrossARegionBoundaryToEmpty)
     auto& third = a.push<int>(3);   // grows into region 2
     LONGS_EQUAL(3, third);
     UNSIGNED_LONGS_EQUAL(regionSize * 2, a.capacity());
-    UNSIGNED_LONGS_EQUAL(regionSize + kAlign, a.used());
+    UNSIGNED_LONGS_EQUAL(regionSize + step, a.used());
 
     a.pop<int>();   // region 2
     a.pop<int>();   // region 1 (last)
@@ -1034,7 +1107,7 @@ TEST(Growth, PopUnwindsBackAcrossARegionBoundaryToEmpty)
 
 TEST(Growth, DrainedRegionIsReusedOnTheNextGrowthInsteadOfAllocatingAgain)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = footprint<int>() * 2;
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
     a.push<int>(1);
@@ -1058,7 +1131,7 @@ TEST(Growth, DrainedRegionIsReusedOnTheNextGrowthInsteadOfAllocatingAgain)
 
 TEST(Growth, ContainsFindsPointersInEveryLinkedRegion)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = footprint<int>() * 2;
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
     a.push<int>(1);
@@ -1066,12 +1139,16 @@ TEST(Growth, ContainsFindsPointersInEveryLinkedRegion)
     auto& grown = a.push<int>(3); // lives in region 2
 
     CHECK_TRUE(a.contains(&grown));
-    CHECK_FALSE(a.contains(a.data().data() + a.capacity())); // past everything
+
+    // Regions are separate allocations, so "one past the end" is not a meaningful probe;
+    // an address that belongs to something else entirely is.
+    int elsewhere = 0;
+    CHECK_FALSE(a.contains(&elsewhere));
 }
 
 TEST(Growth, DataOnlyCoversTheFirstRegion)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = footprint<int>() * 2;
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
     a.push<int>(1);
@@ -1084,19 +1161,19 @@ TEST(Growth, DataOnlyCoversTheFirstRegion)
 
 TEST(Growth, SliceLandsInASecondRegionViaTheOffsetAfterTheFirst)
 {
-    auto regionSize = kAlign * 4;
+    auto regionSize = filler_region();
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
-    auto fill = a.push_array<std::byte>(regionSize);
+    auto fill = push_filler(a, regionSize);
     (void)fill;
     UNSIGNED_LONGS_EQUAL(regionSize, a.used());
 
-    auto& marker = a.push<int>(55); // grows into region 2, at its offset 0
+    auto& marker = a.push<int>(55); // grows into region 2, right after its header
 
     auto sub = a.slice(regionSize, kAlign);
 
     CHECK_TRUE(sub.is_valid());
-    POINTERS_EQUAL(&marker, sub.data().data());
+    POINTERS_EQUAL(&marker, sub.data().data() + header_bytes<int>(false));
 }
 
 TEST(Growth, PartitionAlwaysFailsOnAGrowableArenaEvenWhenEverythingFits)
@@ -1113,11 +1190,11 @@ TEST(Growth, PartitionAlwaysFailsOnAGrowableArenaEvenWhenEverythingFits)
 
 TEST(Growth, CommitFlagStillWorksTogetherWithExpand)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = filler_region();
     auto a = arena::create(memory_source::heap, regionSize, flags::expand | flags::commit);
     CHECK_TRUE(a.is_valid());
 
-    auto fill = a.push_array<std::byte>(regionSize);
+    auto fill = push_filler(a, regionSize);
     (void)fill;
     auto& grown = a.push<int>(5);
 
@@ -1129,11 +1206,11 @@ TEST(Growth, PinToPhysicalAppliesToEachGrownRegionWithoutFailing)
 {
     // Locking pages can be refused (rlimit / privileges); growth must not fail
     // because of it, and unpin() must still work across every linked region.
-    auto regionSize = kAlign * 2;
+    auto regionSize = filler_region();
     auto a = arena::create(memory_source::heap, regionSize, flags::expand | flags::pin_to_physical);
     CHECK_TRUE(a.is_valid());
 
-    auto fill = a.push_array<std::byte>(regionSize);
+    auto fill = push_filler(a, regionSize);
     (void)fill;
     auto& grown = a.push<int>(1);
     (void)grown;
@@ -1144,10 +1221,10 @@ TEST(Growth, PinToPhysicalAppliesToEachGrownRegionWithoutFailing)
 
 TEST(Growth, ResetReclaimsEveryRegionAndMovesTheTailBackToTheFirstOne)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = filler_region();
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
-    auto fill = a.push_array<std::byte>(regionSize);
+    auto fill = push_filler(a, regionSize);
     (void)fill;
     a.push<int>(1); // grows into region 2
 
@@ -1159,7 +1236,7 @@ TEST(Growth, ResetReclaimsEveryRegionAndMovesTheTailBackToTheFirstOne)
 
     // Filling past the first region's boundary again reuses region 2 instead of
     // growing a third one.
-    auto refill = a.push_array<std::byte>(regionSize);
+    auto refill = push_filler(a, regionSize);
     (void)refill;
     a.push<int>(2);
 
@@ -1168,10 +1245,10 @@ TEST(Growth, ResetReclaimsEveryRegionAndMovesTheTailBackToTheFirstOne)
 
 TEST(Growth, SaveRestoreAbandonsRegionsGrownAfterTheSavePoint)
 {
-    auto regionSize = kAlign * 2;
+    auto regionSize = filler_region();
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
-    auto fill = a.push_array<std::byte>(regionSize); // fills region 1
+    auto fill = push_filler(a, regionSize); // fills region 1
     (void)fill;
     CHECK_TRUE(a.save());
 
@@ -1188,10 +1265,37 @@ TEST(Growth, SaveRestoreAbandonsRegionsGrownAfterTheSavePoint)
     UNSIGNED_LONGS_EQUAL(regionSize * 2, a.capacity());
 }
 
+// A drained region that is too small for the next push is replaced by a right-sized one;
+// whatever is linked behind it has to survive that, not be orphaned (and leaked).
+TEST(Growth, ReplacingAnUndersizedDrainedRegionKeepsTheRegionsBehindIt)
+{
+    auto regionSize = filler_region();
+    auto a = arena::create(memory_source::heap, regionSize, flags::expand);
+
+    auto one = push_filler(a, regionSize);
+    auto two = push_filler(a, regionSize);
+    auto three = push_filler(a, regionSize);
+    CHECK_FALSE(one.empty());
+    UNSIGNED_LONGS_EQUAL(regionSize * 3, a.capacity());
+
+    a.pop_array(three);
+    a.pop_array(two);   // regions 2 and 3 are drained but stay linked
+
+    // Too big for drained region 2, which is dropped; region 3 stays linked behind
+    // the replacement.
+    auto big = a.push_array<std::byte>(regionSize * 4);
+    CHECK_FALSE(big.empty());
+    UNSIGNED_LONGS_EQUAL(regionSize * 2 + footprint<std::byte>(regionSize * 4), a.capacity());
+
+    a.pop_array(big);
+    a.pop_array(one);
+    UNSIGNED_LONGS_EQUAL(0u, a.used());
+}
+
 TEST(Growth, CapacityUsedAndRemainingAggregateAcrossSeveralRegions)
 {
-    constexpr std::size_t regionSize = kAlign * 2;
-    using Chunk = std::array<std::byte, regionSize>;
+    using Chunk = std::array<std::byte, kAlign * 2>;
+    const auto regionSize = footprint<Chunk>();
 
     auto a = arena::create(memory_source::heap, regionSize, flags::expand);
 
@@ -1214,9 +1318,9 @@ TEST(Growth, ExpandCustomUsesTheCallbackForTheNextRegionsSize)
     CHECK_TRUE(a.is_valid());
     auto region1 = a.capacity();
 
-    auto fill = a.push_array<std::byte>(region1); // fills region 1 in one call
+    auto fill = push_filler(a, region1); // fills region 1 in one call
     (void)fill;
-    auto& grown = a.push<int>(1);                  // grows into region 2
+    auto& grown = a.push<int>(1);        // grows into region 2
     (void)grown;
 
     UNSIGNED_LONGS_EQUAL(region1 + region1 * 2, a.capacity());
@@ -1229,14 +1333,14 @@ TEST(Growth, ExpandCustomReceivesTheCurrentRegionsSizeEachTime)
         [&](std::size_t cur) { seen.push_back(cur); return cur * 2; }));
     auto region1 = a.capacity();
 
-    auto fill1 = a.push_array<std::byte>(region1); // fills region 1
+    auto fill1 = push_filler(a, region1); // fills region 1
     (void)fill1;
-    a.push<int>(1);                                 // grows into region 2 (cb sees region1)
+    a.push<int>(1);                       // grows into region 2 (cb sees region1)
 
     auto region2 = a.capacity() - region1;
-    auto fill2 = a.push_array<std::byte>(region2 - aligned(sizeof(int))); // fills the rest of region 2
+    auto fill2 = push_filler(a, region2 - footprint<int>()); // fills the rest of region 2
     (void)fill2;
-    a.push<int>(2);                                 // grows into region 3 (cb sees region2)
+    a.push<int>(2);                       // grows into region 3 (cb sees region2)
 
     UNSIGNED_LONGS_EQUAL(2u, seen.size());
     UNSIGNED_LONGS_EQUAL(region1, seen[0]);
@@ -1249,7 +1353,7 @@ TEST(Growth, ExpandCustomGrowthIsClampedToFitAnOversizedPushEvenIfTheCallbackRet
         [](std::size_t) { return 8; })); // deliberately too small
     auto region1 = a.capacity();
 
-    auto fill = a.push_array<std::byte>(region1);
+    auto fill = push_filler(a, region1);
     (void)fill;
 
     // The callback says 8, but a push bigger than that still has to fit.
@@ -1265,7 +1369,7 @@ TEST(Growth, FailedGrowthReportsAllocFailedWithoutCorruptingTheArena)
         [](std::size_t) { return ~std::size_t{ 0 } / 2; })); // an impossible region size
     auto region1 = a.capacity();
 
-    auto fill = a.push_array<std::byte>(region1);
+    auto fill = push_filler(a, region1);
     (void)fill;
 
     auto overflow = a.push_array<int>(1);
@@ -1326,7 +1430,7 @@ TEST(SaveRestore, NoClearArenasKeepTheReclaimedBytes)
     std::memset(span.data(), 0x77, span.size());
     a.restore();
 
-    CHECK_TRUE(all_equal(a.data().data(), 64, 0x77));
+    CHECK_TRUE(all_equal(span.data(), 64, 0x77));
 }
 
 TEST(SaveRestore, SavePointsNestLifo)
@@ -1477,7 +1581,7 @@ TEST(Construction, CompileTimeAndRuntimeArraysBehaveIdentically)
 
     UNSIGNED_LONGS_EQUAL(fixed.size(), runtime.size());
     LONGS_EQUAL(8, Tracked::constructed);
-    UNSIGNED_LONGS_EQUAL(2u * aligned(4 * sizeof(Tracked) + kGuardSz), a.used());
+    UNSIGNED_LONGS_EQUAL(2u * footprint<Tracked>(4), a.used());
 
     a.pop_array(runtime);
     a.pop_array(fixed);
@@ -1598,7 +1702,7 @@ TEST(MaskedExceptions, PushSwallowsTheThrowAndKeepsTheSlot)
     (void)value;
 
     // Documented: the storage is reserved but may not hold a constructed object.
-    UNSIGNED_LONGS_EQUAL(before + aligned(sizeof(Fragile)), a.used());
+    UNSIGNED_LONGS_EQUAL(before + footprint<Fragile>(), a.used());
     LONGS_EQUAL(0, Fragile::live);
 }
 
@@ -1612,7 +1716,7 @@ TEST(MaskedExceptions, PushArrayReturnsWhatItManagedToBuild)
 
     UNSIGNED_LONGS_EQUAL(3u, span.size());
     LONGS_EQUAL(3, Fragile::live);
-    UNSIGNED_LONGS_EQUAL(before + aligned(3 * sizeof(Fragile)), a.used());
+    UNSIGNED_LONGS_EQUAL(before + footprint<Fragile>(3), a.used());
 
     a.pop_array(span);
 
@@ -1673,8 +1777,8 @@ TEST(MdArray, ShapeAndStorageMatchTheExtents)
     UNSIGNED_LONGS_EQUAL(2u, md.extent(0));
     UNSIGNED_LONGS_EQUAL(3u, md.extent(1));
     UNSIGNED_LONGS_EQUAL(6u, md.size());
-    UNSIGNED_LONGS_EQUAL(aligned(6 * sizeof(int)), a.used());
-    POINTERS_EQUAL(a.data().data(), (std::byte*)md.data_handle());
+    UNSIGNED_LONGS_EQUAL(footprint<int>(6), a.used());
+    POINTERS_EQUAL(a.data().data() + header_bytes<int>(true), (std::byte*)md.data_handle());
 }
 
 TEST(MdArray, IndexingIsRowMajorByDefault)
@@ -1849,208 +1953,6 @@ TEST(SourceInfo, OriginSurvivesAMove)
 
 #endif // ENGRAM_ENABLE_SOURCE_INFO
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-
-// ---------------------------------------------------------------------------
-// ENGRAM_TRACK_TYPE_SIZE: the untyped pop()
-// ---------------------------------------------------------------------------
-TEST_GROUP(EasyPop)
-{
-    void setup() override { Tracked::reset(); }
-};
-
-TEST(EasyPop, PopRewindsASingleObject)
-{
-    auto a = arena::heap(4096);
-
-    auto& value = a.push<int>(42);
-    (void)value;
-    UNSIGNED_LONGS_EQUAL(1u, a.push_depth());
-    UNSIGNED_LONGS_EQUAL(aligned(sizeof(int)), a.used());
-
-    a.pop();
-
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-    UNSIGNED_LONGS_EQUAL(0u, a.count());
-}
-
-TEST(EasyPop, PopHandlesEveryKindOfPush)
-{
-    auto a = arena::heap(4096);
-
-    auto& value = a.push<int>(1);
-    (void)value;
-    auto after_value = a.used();
-
-    auto span = a.push_array<float>(32);
-    (void)span;
-    auto after_span = a.used();
-
-    auto fixed = a.push_array<8, double>();
-    (void)fixed;
-    auto after_fixed = a.used();
-
-    auto view = a.push_string(std::string_view{ "engram" });
-    (void)view;
-    UNSIGNED_LONGS_EQUAL(4u, a.push_depth());
-
-    a.pop();
-    UNSIGNED_LONGS_EQUAL(after_fixed, a.used());
-    a.pop();
-    UNSIGNED_LONGS_EQUAL(after_span, a.used());
-    a.pop();
-    UNSIGNED_LONGS_EQUAL(after_value, a.used());
-    a.pop();
-
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-    UNSIGNED_LONGS_EQUAL(0u, a.count());
-}
-
-TEST(EasyPop, PopZeroesTheReclaimedBytes)
-{
-    auto a = arena::heap(4096);
-
-    auto span = a.push_array<std::byte>(256);
-    std::memset(span.data(), 0x5A, span.size());
-
-    a.pop();
-
-    CHECK_TRUE(all_equal(a.data().data(), 256, 0x00));
-}
-
-TEST(EasyPop, NoClearArenasKeepTheReclaimedBytes)
-{
-    alignas(std::max_align_t) unsigned char storage[1024];
-    auto a = arena::adopt(storage, sizeof(storage), flags::no_clear);
-
-    auto span = a.push_array<std::byte>(64);
-    std::memset(span.data(), 0x77, span.size());
-
-    a.pop();
-
-    CHECK_TRUE(all_equal(a.data().data(), 64, 0x77));
-}
-
-TEST(EasyPop, PopRunsNoDestructors)
-{
-    auto a = arena::heap(4096);
-
-    auto span = a.push_array<Tracked>(4, 7);
-    UNSIGNED_LONGS_EQUAL(4u, span.size());
-    LONGS_EQUAL(4, Tracked::constructed);
-
-    a.pop();
-
-    LONGS_EQUAL(0, Tracked::destroyed);
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-}
-
-TEST(EasyPop, TypedPopsKeepTheRecordStackInStep)
-{
-    auto a = arena::heap(4096);
-
-    auto& value = a.push<int>(1);
-    (void)value;
-    auto span = a.push_array<int>(4);
-    UNSIGNED_LONGS_EQUAL(2u, a.push_depth());
-
-    a.pop_array(span);
-    UNSIGNED_LONGS_EQUAL(1u, a.push_depth());
-
-    a.pop();
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-}
-
-TEST(EasyPop, ResetAndRestoreRewindTheRecordStack)
-{
-    auto a = arena::heap(4096);
-
-    auto& anchor = a.push<int>(1);
-    (void)anchor;
-    CHECK_TRUE(a.save());
-
-    auto span = a.push_array<int>(4);
-    (void)span;
-    auto view = a.push_string(std::string_view{ "abc" });
-    (void)view;
-    UNSIGNED_LONGS_EQUAL(3u, a.push_depth());
-
-    CHECK_TRUE(a.restore());
-    UNSIGNED_LONGS_EQUAL(1u, a.push_depth());
-
-    a.pop();
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-
-    auto& again = a.push<int>(2);
-    (void)again;
-    a.reset();
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-}
-
-TEST(EasyPop, RecordStackIsBounded)
-{
-    auto a = arena::heap(1 << 16);
-
-    for (std::size_t i = 0; i < ENGRAM_MAX_PUSH_DEPTH; ++i)
-    {
-        auto& value = a.push<int>(1);
-        (void)value;
-    }
-
-    UNSIGNED_LONGS_EQUAL((std::size_t)ENGRAM_MAX_PUSH_DEPTH, a.push_depth());
-
-    // One push past the depth limit fails instead of overrunning the record array.
-    auto overflow = a.push_array<int>(1);
-    CHECK_TRUE(overflow.empty());
-    LONGS_EQUAL((long)arena_error::alloc_failed, (long)a.error());
-    UNSIGNED_LONGS_EQUAL((std::size_t)ENGRAM_MAX_PUSH_DEPTH, a.push_depth());
-
-    for (std::size_t i = 0; i < ENGRAM_MAX_PUSH_DEPTH; ++i)
-        a.pop();
-
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-}
-
-TEST(EasyPop, WorksOnASlice)
-{
-    auto parent = arena::heap(4096);
-    auto sub = parent.slice(1024, 1024);
-
-    auto span = sub.push_array<int>(16);
-    (void)span;
-    UNSIGNED_LONGS_EQUAL(1u, sub.push_depth());
-
-    sub.pop();
-
-    UNSIGNED_LONGS_EQUAL(0u, sub.used());
-    UNSIGNED_LONGS_EQUAL(0u, parent.used());
-}
-
-TEST(EasyPop, UntypedPopWorksAcrossAGrownRegionBoundary)
-{
-    auto regionSize = kAlign * 2;
-    auto a = arena::create(memory_source::heap, regionSize, flags::expand);
-
-    auto fill = a.push_array<std::byte>(regionSize); // fills region 1
-    (void)fill;
-    auto& grown = a.push<int>(9);                    // grows into region 2
-    (void)grown;
-    UNSIGNED_LONGS_EQUAL(2u, a.push_depth());
-
-    a.pop(); // rewinds the int in region 2
-    UNSIGNED_LONGS_EQUAL(regionSize, a.used());
-
-    a.pop(); // rewinds the push_array, back in region 1
-    UNSIGNED_LONGS_EQUAL(0u, a.used());
-    UNSIGNED_LONGS_EQUAL(0u, a.push_depth());
-}
-
-#endif // ENGRAM_TRACK_TYPE_SIZE
-
 // ---------------------------------------------------------------------------
 // pop(T&): dispatching on what was pushed
 // ---------------------------------------------------------------------------
@@ -2091,7 +1993,7 @@ TEST(PopDispatch, StringViewsRouteToPopString)
     auto a = arena::heap(4096);
 
     auto view = a.push_string(std::string_view{ "engram" });
-    UNSIGNED_LONGS_EQUAL(aligned(7 + kGuardSz), a.used());
+    UNSIGNED_LONGS_EQUAL(string_footprint(6), a.used());
 
     a.pop(view);
 
@@ -2133,7 +2035,7 @@ TEST(PopDispatch, UnwindsAMixedStackInReverse)
     auto many = a.push_array<Tracked>(2, 2);
     auto text = a.push_string(std::string_view{ "tail" });
 
-    const auto expected = aligned(sizeof(Tracked)) + aligned(2 * sizeof(Tracked) + kGuardSz) + aligned(5 + kGuardSz);
+    const auto expected = footprint<Tracked>() + footprint<Tracked>(2) + string_footprint(4);
     UNSIGNED_LONGS_EQUAL(expected, a.used());
     LONGS_EQUAL(3, Tracked::constructed);
 

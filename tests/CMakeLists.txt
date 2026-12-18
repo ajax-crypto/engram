@@ -55,6 +55,13 @@ if(WIN32)
     set(ENGRAM_HOSTED_LIBS advapi32 onecore)
 endif()
 
+# Metadata headers are on by default, so every target below runs with them unless it
+# says otherwise. A project-wide ENGRAM_DISABLE_METADATA must not leak into them (the
+# metadata suite would have nothing to test); the opt-out has targets of its own.
+# ENGRAM_TRACK_TYPE_SIZE (single-header build only) is rejected by the header + source
+# build, which every target using ENGRAM_DEFINITIONS here compiles.
+list(REMOVE_ITEM ENGRAM_DEFINITIONS ENGRAM_DISABLE_METADATA ENGRAM_TRACK_TYPE_SIZE)
+
 engram_add_test(engram_test_hcpp
     SOURCES  test_hcpp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -75,24 +82,62 @@ engram_add_test(engram_test_hcpp_srcinfo
     DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_SOURCE_INFO
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
-# And again with the untyped pop() enabled.
-engram_add_test(engram_test_hcpp_track_type_size
+# And with the metadata headers opted out of: the bare layout, where a push costs
+# exactly its payload.
+engram_add_test(engram_test_hcpp_nometadata
     SOURCES  test_hcpp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
-    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_TRACK_TYPE_SIZE
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_METADATA
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
-# And again with push_array/push_string overwrite detection, push-depth balance
-# asserts and RTTI type checks (debug builds only; see ENGRAM_ENABLE_DIAGNOSTICS
-# in engram.h). Its own dedicated suite: unlike test_hcpp.cpp, every test here
-# keeps push/pop balanced since the arena's destructor now asserts on imbalance.
+# The in-arena metadata headers: their layout, the untyped pop(), user data and the
+# untyped / typed iterators. Its own suite, since it checks the header bytes themselves.
+engram_add_test(engram_test_hcpp_metadata
+    SOURCES  test_metadata.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    DEFINES  ${ENGRAM_DEFINITIONS}
+    LIBS     ${ENGRAM_HOSTED_LIBS})
+
+# ...with exception masking, so a throwing constructor mid-push_array has to trim the header.
+engram_add_test(engram_test_hcpp_metadata_masked
+    SOURCES  test_metadata.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_MASK_EXCEPTIONS
+    LIBS     ${ENGRAM_HOSTED_LIBS})
+
+# ...with 8-byte size fields.
+engram_add_test(engram_test_hcpp_metadata_size8
+    SOURCES  test_metadata.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_METADATA_SIZE_BYTES=8
+    LIBS     ${ENGRAM_HOSTED_LIBS})
+
+# ...without allocation tracking or save/restore, which the headers must not depend on.
+engram_add_test(engram_test_hcpp_metadata_lean
+    SOURCES  test_metadata.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_TRACKING ENGRAM_DISABLE_SAVE_RESTORE
+    LIBS     ${ENGRAM_HOSTED_LIBS})
+
+# ...and with RTTI switched off: no type names, no typed iterators.
+engram_add_test(engram_test_hcpp_metadata_nortti
+    SOURCES  test_metadata.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_RTTI
+    LIBS     ${ENGRAM_HOSTED_LIBS})
+
+# And again with push_array/push_string overwrite detection and push/pop balance
+# asserts (debug builds only; see ENGRAM_ENABLE_DIAGNOSTICS in engram.h), which with the
+# default metadata headers also validate the type and size every pop is given. Its own
+# dedicated suite: unlike test_hcpp.cpp, every test here keeps push/pop balanced
+# since the arena's destructor now asserts on imbalance.
 engram_add_test(engram_test_hcpp_diagnostics
     SOURCES  test_diagnostics.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
     DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_DIAGNOSTICS
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
-# ...and once more with ENGRAM_MASK_EXCEPTIONS too, so the truncate_array path
+# ...once more with ENGRAM_MASK_EXCEPTIONS too, so the truncate_array path
 # (a throwing constructor mid-push_array) also gets a guard.
 engram_add_test(engram_test_hcpp_diagnostics_masked
     SOURCES  test_diagnostics.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
@@ -100,12 +145,12 @@ engram_add_test(engram_test_hcpp_diagnostics_masked
     DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_DIAGNOSTICS ENGRAM_MASK_EXCEPTIONS
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
-# ...and once more with ENGRAM_TRACK_TYPE_SIZE too, so the untyped pop()'s
-# interaction with the diagnostics depth counter gets covered as well.
-engram_add_test(engram_test_hcpp_diagnostics_track_type_size
+# ...and with the metadata headers opted out of, where the balance check falls back on
+# the live allocation count and nothing validates types.
+engram_add_test(engram_test_hcpp_diagnostics_nometadata
     SOURCES  test_diagnostics.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
-    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_DIAGNOSTICS ENGRAM_TRACK_TYPE_SIZE
+    DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_DIAGNOSTICS ENGRAM_DISABLE_METADATA
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
 # Trimmed profiles: what is left once save/restore, and then everything optional,
@@ -116,10 +161,11 @@ engram_add_test(engram_test_hcpp_nosave
     DEFINES  ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_SAVE_RESTORE
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
+# ENGRAM_MINIMAL has to win over an explicit metadata request.
 engram_add_test(engram_test_hcpp_minimal
     SOURCES  test_profiles.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../src
-    DEFINES  ENGRAM_MINIMAL
+    DEFINES  ENGRAM_MINIMAL ENGRAM_ENABLE_METADATA
     LIBS     ${ENGRAM_HOSTED_LIBS})
 
 engram_add_test(engram_test_freestanding

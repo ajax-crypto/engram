@@ -29,7 +29,10 @@
 #undef ENGRAM_ENABLE_RDMA
 #undef ENGRAM_ENABLE_GPUDIRECT
 #undef ENGRAM_ENABLE_DMABUF
-#undef ENGRAM_TRACK_TYPE_SIZE
+#undef ENGRAM_ENABLE_METADATA
+#ifndef ENGRAM_DISABLE_METADATA
+#define ENGRAM_DISABLE_METADATA
+#endif
 
 // DX12 (Windows) and Metal (Apple) are switched on by the platform block below;
 // Vulkan is the Linux equivalent and has to be asked for.
@@ -70,6 +73,12 @@
 #include <stdlib.h>
 #include <assert.h>
 
+// The untyped pop() and its push-record array were replaced by the in-arena metadata
+// headers (on by default); only the single-header build still has ENGRAM_TRACK_TYPE_SIZE.
+#ifdef ENGRAM_TRACK_TYPE_SIZE
+#error "engram: ENGRAM_TRACK_TYPE_SIZE no longer exists in the header + source build - the untyped pop() and push_depth() come with the metadata headers, which are on by default (see ENGRAM_DISABLE_METADATA)."
+#endif
+
 #ifndef ENGRAM_DISABLE_PMR
 #include <memory_resource>
 #endif
@@ -86,18 +95,42 @@
 #define ENGRAM_ENABLE_SOURCE_INFO
 #endif
 
-// Canary-guards push_array/push_string, tracks push/pop balance, and (RTTI)
-// validates the type given to pop against what was pushed. Opt-in: requires
-// both a debug build and this macro, so plain debug builds are unaffected.
+// Canary-guards push_array/push_string and, with the metadata headers (the default),
+// validates the type and size given to pop against the in-arena header of what was
+// pushed. Also asserts that every push was popped by the time the arena is destroyed.
+// Opt-in: requires both a debug build and this macro, so plain debug builds are unaffected.
 #if defined(ENGRAM_ENABLE_DIAGNOSTICS) && !defined(_DEBUG)
 #undef ENGRAM_ENABLE_DIAGNOSTICS
 #endif
 
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
+// RTTI supplies the type-name string stored in each header; without it (or with
+// ENGRAM_DISABLE_RTTI) the name is skipped and the typed iterators are unavailable.
+#if !defined(ENGRAM_DISABLE_RTTI) && (defined(__cpp_rtti) || defined(__GXX_RTTI) || defined(_CPPRTTI))
+#define ENGRAM_HAS_RTTI
+#endif
+
+// ENGRAM_ENABLE_METADATA: every push is preceded by a header stored in the arena itself.
+// On by default; define ENGRAM_DISABLE_METADATA (or ENGRAM_MINIMAL) to get the bare layout
+// back. The decision has to be the same in every translation unit and in engram.cpp.
+#ifdef ENGRAM_DISABLE_METADATA
+#undef ENGRAM_ENABLE_METADATA
+#elif !defined(ENGRAM_ENABLE_METADATA)
+#define ENGRAM_ENABLE_METADATA
+#endif
+
+#ifdef ENGRAM_ENABLE_METADATA
+/**
+ * @brief Width in bytes of the size fields in a metadata header (data size, previous-header
+ *        offset and array element count). 4 by default; define it as 8 for arenas of 4 GiB or more.
+ */
+#ifndef ENGRAM_METADATA_SIZE_BYTES
+#define ENGRAM_METADATA_SIZE_BYTES 4
+#endif
+#if ENGRAM_METADATA_SIZE_BYTES != 4 && ENGRAM_METADATA_SIZE_BYTES != 8
+#error "engram: ENGRAM_METADATA_SIZE_BYTES must be 4 or 8."
+#endif
+#ifdef ENGRAM_HAS_RTTI
 #include <typeinfo>
-/** @brief Push records held per arena under `ENGRAM_ENABLE_DIAGNOSTICS`. */
-#ifndef ENGRAM_MAX_DIAG_DEPTH
-#define ENGRAM_MAX_DIAG_DEPTH 64
 #endif
 #endif
 
@@ -113,20 +146,6 @@
 #define ENGRAM_SOURCE_ARG
 #endif
 
-// push<T>/push_array<T>/push_string record the type they stash; pop<T>/pop_array<T>/
-// pop_string check it back via RTTI, and the same records give push/pop their
-// balance-assert depth counter. `type_name == nullptr` skips the RTTI comparison
-// (used by the untyped ENGRAM_TRACK_TYPE_SIZE pop(), which has no type to compare).
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-#define ENGRAM_DIAG_PUSH(T)       diag_push_record(typeid(T).name(), sizeof(T))
-#define ENGRAM_DIAG_POP(T)        diag_pop_record(typeid(T).name(), sizeof(T))
-#define ENGRAM_DIAG_POP_UNTYPED() diag_pop_record(nullptr, 0)
-#else
-#define ENGRAM_DIAG_PUSH(T)       ((void)0)
-#define ENGRAM_DIAG_POP(T)        ((void)0)
-#define ENGRAM_DIAG_POP_UNTYPED() ((void)0)
-#endif
-
 #ifdef _MSC_VER
 #include <malloc.h>
 #define ENGRAM_STACK_ALLOC(sz) _alloca(sz)
@@ -135,13 +154,6 @@
 #else
 #warning "ENGRAM_STACK_ALLOC is not defined for this compiler; ENGRAM_STACK_ARENA will not work."
 #define ENGRAM_STACK_ALLOC(sz) nullptr
-#endif
-
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-/** @brief Number of pushes @ref engram::arena::pop can rewind through. */
-#ifndef ENGRAM_MAX_PUSH_DEPTH
-#define ENGRAM_MAX_PUSH_DEPTH 32
-#endif
 #endif
 
 /** @brief Depth of the fixed save-point stack used by @ref engram::arena::save. */
@@ -355,10 +367,180 @@ inline void write_overwrite_guard(std::byte*) {}
 inline void check_overwrite_guard(const std::byte*) {}
 #endif
 
+// Bits of the 16 reserved flag bits in a metadata header (ENGRAM_ENABLE_METADATA). The
+// first three also say which optional header fields are present; `array`/`string` are
+// what a push reports through push_info::kind.
+namespace header_flags
+{
+    inline constexpr std::uint16_t array      = 1;  ///< push_array / push_string: the header holds an element count.
+    inline constexpr std::uint16_t destructor = 2;  ///< The header holds a destructor thunk (non-trivially destructible T).
+    inline constexpr std::uint16_t type_name  = 4;  ///< The header holds the NUL-terminated RTTI type name.
+    inline constexpr std::uint16_t string     = 8;  ///< The array was made by push_string.
+}
+
+// What a push tells the arena about itself so it can write (or, on pop, check) the
+// header. Empty when metadata is compiled out, so it costs nothing to build.
+#ifdef ENGRAM_ENABLE_METADATA
+struct push_info
+{
+    const char* type_name = nullptr;
+    void (*destroy)(void* first, std::size_t count) = nullptr;
+    std::size_t data_size = 0;   // payload bytes, excluding any diagnostics guard
+    std::size_t count = 1;
+    std::uint16_t kind = 0;      // header_flags::array and/or header_flags::string
+};
+#else
+struct push_info {};
+#endif
+
 } // namespace detail
 
 /** @brief Opaque implementation storage (PIMPL); the full definition lives in engram.cpp. */
 struct impl_data;
+
+class arena;
+
+#ifdef ENGRAM_ENABLE_METADATA
+
+/** @brief What the in-arena header of one push records (see `ENGRAM_ENABLE_METADATA`). */
+struct metadata
+{
+    std::byte* data = nullptr;       ///< First byte of the payload; `nullptr` in an empty result.
+    std::size_t size = 0;            ///< Payload bytes: `sizeof(T)` for a scalar, the element bytes of an array (a string's include the NUL).
+    std::size_t count = 0;           ///< Elements: 1 for a scalar, the element count for an array, the length for a string (NUL excluded).
+    std::size_t header_size = 0;     ///< Bytes the header takes in the arena, padding included.
+    std::uint64_t user_data = 0;     ///< The 8 user-defined bytes (see @ref arena::set_user_data).
+    const char* type_name = nullptr; ///< RTTI name of the element type, or `nullptr` if none was recorded.
+    bool is_array = false;           ///< Pushed with `push_array` / `push_md_array` / `push_string`.
+    bool is_string = false;          ///< Pushed with `push_string`.
+    bool has_destructor = false;     ///< A non-trivially destructible type; the untyped `pop()` runs it.
+};
+
+/**
+ * @brief Walks the pushes of an arena in order using their metadata headers, without being
+ *        told their types (get one from @ref arena::iterator or @ref arena::reverse_iterator).
+ *
+ * @details An iterator is a cheap snapshot of a position: pushing, popping, restoring or
+ * resetting the arena while one is live invalidates it. It must not outlive the arena.
+ */
+class untyped_iterator
+{
+public:
+    /** @return `true` if the next call to @ref next, @ref next_array or @ref skip will succeed. */
+    [[nodiscard]] bool has_next() const noexcept;
+
+    /**
+     * @brief Return the next push as a `T&` and move past it.
+     * @details Reads the first (or only) element of an array push. Calling it when
+     * @ref has_next is `false` aborts, like `arena::push` on an exhausted arena, since a
+     * reference cannot report failure. Which `T` is correct is the caller's responsibility.
+     */
+    template <typename T>
+    T& next() noexcept
+    {
+        metadata info;
+        auto* ptr = take(&info);
+        if (!ptr)
+        {
+            assert(false && "engram: iterator::next() past the end");
+            ENGRAM_ABORT();
+        }
+        assert(sizeof(T) <= info.size && "engram: iterator::next<T>() is larger than the push it reads");
+        return *reinterpret_cast<T*>(ptr);
+    }
+
+    /** @brief Like @ref next, but returns every element of an array push (a scalar is a span of one). */
+    template <typename T>
+    std::span<T> next_array() noexcept
+    {
+        metadata info;
+        auto* ptr = take(&info);
+        if (!ptr)
+        {
+            assert(false && "engram: iterator::next_array() past the end");
+            ENGRAM_ABORT();
+        }
+        assert(sizeof(T) <= info.size && "engram: iterator::next_array<T>() is larger than the push it reads");
+        return { reinterpret_cast<T*>(ptr), info.is_array ? info.count : std::size_t{ 1 } };
+    }
+
+    /** @return The header of the push the next call to @ref next would return (`data == nullptr` if none). */
+    [[nodiscard]] metadata peek() const noexcept;
+
+    /** @brief Move past the next push without reading it. Does nothing if there is none. */
+    void skip() noexcept;
+
+private:
+    friend class arena;
+
+    untyped_iterator(impl_data* impl, bool reverse) noexcept;
+
+    // Payload of the next push (filling `out` when given), moving past it; nullptr at the end.
+    std::byte* take(metadata* out) noexcept;
+
+    impl_data* m_impl = nullptr;
+    std::size_t m_pos = static_cast<std::size_t>(-1);  // logical offset of the next header
+    bool m_reverse = false;
+};
+
+#ifdef ENGRAM_HAS_RTTI
+
+/**
+ * @brief An @ref untyped_iterator that only visits pushes of `T`, matched by RTTI type name.
+ *
+ * @details Array and string pushes of `T` are visited too (`next` returns their first element,
+ * @ref next_array all of them); tell them apart with @ref peek. Available only when RTTI is.
+ * @tparam T The element type to visit.
+ */
+template <typename T>
+class typed_iterator
+{
+public:
+    /** @return `true` if there is another push of `T` ahead. */
+    [[nodiscard]] bool has_next() const noexcept { return m_it.has_next(); }
+
+    /** @brief Return the next push of `T` (its first element, for an array) and move to the one after. */
+    T& next() noexcept
+    {
+        auto& value = m_it.template next<T>();
+        seek();
+        return value;
+    }
+
+    /** @brief Like @ref next, but returns every element of an array push. */
+    std::span<T> next_array() noexcept
+    {
+        auto values = m_it.template next_array<T>();
+        seek();
+        return values;
+    }
+
+    /** @return The header of the push the next call to @ref next would return. */
+    [[nodiscard]] metadata peek() const noexcept { return m_it.peek(); }
+
+private:
+    friend class arena;
+
+    explicit typed_iterator(untyped_iterator it) noexcept : m_it(it) { seek(); }
+
+    // Skip forward (in the iterator's direction) to the next push whose type is T.
+    void seek() noexcept
+    {
+        const char* wanted = typeid(std::remove_cv_t<T>).name();
+        for (auto info = m_it.peek(); info.data; info = m_it.peek())
+        {
+            if (info.type_name && std::strcmp(info.type_name, wanted) == 0)
+                return;
+            m_it.skip();
+        }
+    }
+
+    untyped_iterator m_it;
+};
+
+#endif // ENGRAM_HAS_RTTI
+
+#endif // ENGRAM_ENABLE_METADATA
 
 /**
  * @brief Move-only bump-pointer allocator that owns one block of memory.
@@ -425,19 +607,46 @@ private:
     // ENGRAM_MASK_EXCEPTIONS: keep the `built` elements that were constructed and
     // reclaim the rest of the reservation.
     template <typename T>
-    std::span<T> truncate_array(T* base, std::size_t built, std::size_t size)
+    std::span<T> truncate_array(T* base, std::size_t built, std::size_t size, const detail::push_info& info)
     {
         if (built == 0)
         {
-            ENGRAM_DIAG_POP(T);
-            unreserve(align_up_max(sizeof(T) * size + detail::overwrite_guard_sz), true);
+            release_block(sizeof(T) * size + detail::overwrite_guard_sz, info);
             return {};
         }
 
         detail::write_overwrite_guard((std::byte*)(base + built));
         unreserve(align_up_max(sizeof(T) * size + detail::overwrite_guard_sz) -
             align_up_max(sizeof(T) * built + detail::overwrite_guard_sz), false);
+#ifdef ENGRAM_ENABLE_METADATA
+        trim_block(built, sizeof(T) * built);
+#endif
         return { base, built };
+    }
+
+    // What a push/pop of `data_size` payload bytes of T has to tell the arena for its
+    // header (see ENGRAM_ENABLE_METADATA); an empty struct when metadata is compiled out.
+    template <typename T>
+    static detail::push_info describe([[maybe_unused]] std::size_t data_size,
+        [[maybe_unused]] std::uint16_t kind = 0, [[maybe_unused]] std::size_t count = 1)
+    {
+        detail::push_info info{};
+#ifdef ENGRAM_ENABLE_METADATA
+        using U = std::remove_cv_t<T>;
+#ifdef ENGRAM_HAS_RTTI
+        info.type_name = typeid(U).name();
+#endif
+        // Non-capturing, so it decays to a plain function pointer that fits in the header.
+        if constexpr (!std::is_trivially_destructible_v<U> && !std::is_reference_v<U> && std::is_destructible_v<U>)
+            info.destroy = [](void* first, std::size_t n) {
+                for (std::size_t idx = 0; idx < n; ++idx)
+                    release<U>(static_cast<std::byte*>(first) + idx * sizeof(U));
+            };
+        info.data_size = data_size;
+        info.kind = kind;
+        info.count = count;
+#endif
+        return info;
     }
 
     // ---- PIMPL bookkeeping helpers (defined in engram.cpp) ------------------
@@ -448,19 +657,26 @@ private:
     std::byte* base_ptr() const;
 
     // Reserve `bytes` at the current head and return its address. Advances the
-    // offset; optionally bumps the allocation counters and (for ENGRAM_TRACK_TYPE_SIZE)
-    // records the offset so the block can be popped without re-specifying it.
+    // offset and optionally bumps the allocation counters.
     std::byte* reserve(std::size_t bytes, bool countable);
 
     // Release `bytes` from the head and return the address of the freed block
     // (post-retreat head) so the caller can run destructors.
     std::byte* unreserve(std::size_t bytes, bool countable);
 
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    // Diagnostics-only bookkeeping (defined in engram.cpp): records/validates the
-    // pushed type via RTTI and tracks push/pop balance. See ENGRAM_DIAG_PUSH/POP.
-    void diag_push_record(const char* type_name, std::size_t type_size);
-    void diag_pop_record(const char* type_name, std::size_t type_size);
+    // A push: reserves `bytes` of payload (preceded by a header under
+    // ENGRAM_ENABLE_METADATA) and returns the payload's address, or nullptr on failure.
+    std::byte* reserve_block(std::size_t bytes, const detail::push_info& info);
+
+    // A pop: reclaims the most recent reserve_block, header included, and returns the
+    // payload's address so the caller can run destructors. `bytes` and `info` describe
+    // what the caller expects to be popping; ENGRAM_ENABLE_DIAGNOSTICS checks them.
+    std::byte* release_block(std::size_t bytes, const detail::push_info& info);
+
+#ifdef ENGRAM_ENABLE_METADATA
+    // Shrink the most recent push's header to `count` elements / `size` payload bytes
+    // after truncate_array gave the tail of the reservation back.
+    void trim_block(std::size_t count, std::size_t size) noexcept;
 #endif
 
     // Build an arena that adopts external storage (defined in engram.cpp).
@@ -654,13 +870,13 @@ public:
 	template <typename T, typename... ArgsT>
 	[[nodiscard]] T& push(ArgsT&&... args)
 	{
-		auto slot = reserve(sizeof(T), true);
+        const auto info = describe<T>(sizeof(T));
+		auto slot = reserve_block(sizeof(T), info);
         if (!slot)
         {
             assert(false && "engram: push() on an exhausted arena");
             ENGRAM_ABORT();
         }
-        ENGRAM_DIAG_PUSH(T);
 
         if constexpr (!std::is_same_v<T, arena>)
         {
@@ -671,8 +887,7 @@ public:
                 return *reinterpret_cast<T*>(slot);
 #if !defined(ENGRAM_MASK_EXCEPTIONS) && (defined(__cpp_exceptions) || defined(_CPPUNWIND))
             } catch (...) {
-                ENGRAM_DIAG_POP(T);
-                unreserve(sizeof(T), true);
+                release_block(sizeof(T), info);
                 throw;
             }
 #endif
@@ -697,10 +912,10 @@ public:
     template <std::size_t size, typename CharT = char, typename Traits = std::char_traits<CharT>>
     [[nodiscard]] std::basic_string_view<CharT, Traits> push_string(CharT (&str)[size])
     {
-        auto valptr = reinterpret_cast<CharT*>(reserve((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz, true));
+        auto valptr = reinterpret_cast<CharT*>(reserve_block((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz,
+            describe<CharT>((size + 1) * sizeof(CharT), detail::header_flags::array | detail::header_flags::string, size)));
         if (!valptr)
             return {};
-        ENGRAM_DIAG_PUSH(CharT);
         Traits::copy(valptr, str, size);
         Traits::assign(valptr[size], CharT{});
         detail::write_overwrite_guard((std::byte*)(valptr + size + 1));
@@ -711,10 +926,10 @@ public:
     template <std::size_t size, typename CharT = char, typename Traits = std::char_traits<CharT>>
     [[nodiscard]] std::basic_string_view<CharT, Traits> push_string(CharT fillchar = CharT{})
     {
-        auto valptr = reinterpret_cast<CharT*>(reserve((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz, true));
+        auto valptr = reinterpret_cast<CharT*>(reserve_block((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz,
+            describe<CharT>((size + 1) * sizeof(CharT), detail::header_flags::array | detail::header_flags::string, size)));
         if (!valptr)
             return {};
-        ENGRAM_DIAG_PUSH(CharT);
         Traits::assign(valptr, size, fillchar);
         Traits::assign(valptr[size], CharT{});
         detail::write_overwrite_guard((std::byte*)(valptr + size + 1));
@@ -732,10 +947,10 @@ public:
 	{
 		assert(size > 0);
 
-		auto valptr = reinterpret_cast<T*>(reserve(sizeof(T) * size + detail::overwrite_guard_sz, true));
+		const auto info = describe<T>(sizeof(T) * size, detail::header_flags::array, size);
+		auto valptr = reinterpret_cast<T*>(reserve_block(sizeof(T) * size + detail::overwrite_guard_sz, info));
 		if (!valptr)
 			return {};
-		ENGRAM_DIAG_PUSH(T);
 
 		if constexpr (sizeof...(args) > 0 || !std::is_trivially_default_constructible_v<T>)
 		{
@@ -745,15 +960,14 @@ public:
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 #if defined(ENGRAM_MASK_EXCEPTIONS)
 				if (!initialize<T>(slot, std::forward<ArgsT>(args)...))
-					return truncate_array<T>(valptr, idx, size);
+					return truncate_array<T>(valptr, idx, size, info);
 #else
 				try {
 					initialize<T>(slot, std::forward<ArgsT>(args)...);
 				} catch (...) {
 					while (idx-- > 0)
 						release<T>((std::byte*)(valptr + idx));
-					ENGRAM_DIAG_POP(T);
-					unreserve(align_up_max(sizeof(T) * size + detail::overwrite_guard_sz), true);
+					release_block(sizeof(T) * size + detail::overwrite_guard_sz, info);
 					throw;
 				}
 #endif
@@ -813,10 +1027,10 @@ public:
     template <typename CharT = char, typename Traits = std::char_traits<CharT>>
     [[nodiscard]] std::basic_string_view<CharT, Traits> push_string(std::basic_string_view<CharT, Traits> str)
     {
-        auto valptr = reinterpret_cast<CharT*>(reserve((str.size() + 1) * sizeof(CharT) + detail::overwrite_guard_sz, true));
+        auto valptr = reinterpret_cast<CharT*>(reserve_block((str.size() + 1) * sizeof(CharT) + detail::overwrite_guard_sz,
+            describe<CharT>((str.size() + 1) * sizeof(CharT), detail::header_flags::array | detail::header_flags::string, str.size())));
         if (!valptr)
             return {};
-        ENGRAM_DIAG_PUSH(CharT);
         Traits::copy(valptr, str.data(), str.size());
         Traits::assign(valptr[str.size()], CharT{});
         detail::write_overwrite_guard((std::byte*)(valptr + str.size() + 1));
@@ -827,10 +1041,10 @@ public:
     template <typename CharT = char, typename Traits = std::char_traits<CharT>>
     [[nodiscard]] std::basic_string_view<CharT, Traits> push_string(std::size_t size, CharT fillchar = CharT{})
     {
-        auto valptr = reinterpret_cast<CharT*>(reserve((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz, true));
+        auto valptr = reinterpret_cast<CharT*>(reserve_block((size + 1) * sizeof(CharT) + detail::overwrite_guard_sz,
+            describe<CharT>((size + 1) * sizeof(CharT), detail::header_flags::array | detail::header_flags::string, size)));
         if (!valptr)
             return {};
-        ENGRAM_DIAG_PUSH(CharT);
         Traits::assign(valptr, size, fillchar);
         Traits::assign(valptr[size], CharT{});
         detail::write_overwrite_guard((std::byte*)(valptr + size + 1));
@@ -841,16 +1055,15 @@ public:
 	template <typename T>
 	void pop() 
 	{ 
-		ENGRAM_DIAG_POP(T);
-		release<T>(unreserve(sizeof(T), true));
+		release<T>(release_block(sizeof(T), describe<T>(sizeof(T))));
 	}
 
     /** @brief Destroy and pop a runtime-sized `T` array (@p size elements). */
     template <typename T>
 	void pop_array(std::size_t size) 
     {
-		ENGRAM_DIAG_POP(T);
-		auto valptr = unreserve(sizeof(T) * size + detail::overwrite_guard_sz, true);
+		auto valptr = release_block(sizeof(T) * size + detail::overwrite_guard_sz,
+			describe<T>(sizeof(T) * size, detail::header_flags::array, size));
 		detail::check_overwrite_guard(valptr + sizeof(T) * size);
 		if constexpr (!std::is_scalar_v<T> && std::is_destructible_v<T>)
 			for (std::size_t idx = 0; idx < size; ++idx)
@@ -875,8 +1088,8 @@ public:
     template <typename CharT = char, typename Traits = std::char_traits<CharT>>
     void pop_string(std::basic_string_view<CharT, Traits> str)
     {
-        ENGRAM_DIAG_POP(CharT);
-        auto valptr = unreserve((str.size() + 1) * sizeof(CharT) + detail::overwrite_guard_sz, true);
+        auto valptr = release_block((str.size() + 1) * sizeof(CharT) + detail::overwrite_guard_sz,
+            describe<CharT>((str.size() + 1) * sizeof(CharT), detail::header_flags::array | detail::header_flags::string, str.size()));
         detail::check_overwrite_guard(valptr + (str.size() + 1) * sizeof(CharT));
     }
 
@@ -905,20 +1118,46 @@ public:
             pop<bare>();
     }
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
+#ifdef ENGRAM_ENABLE_METADATA
 
     /**
-     * @brief Pop the most recent push, whatever it was (requires `ENGRAM_TRACK_TYPE_SIZE`).
+     * @brief Pop the most recent push, whatever it was (available unless `ENGRAM_DISABLE_METADATA`).
      *
-     * @details Every `push*` records the offset it started at, so this rewinds to it
-     * without being told the type or the element count. It runs **no destructors** — use
-     * the typed `pop` / `pop_array` / `pop_string` for anything that needs cleanup. The
-     * reclaimed bytes are zeroed unless the arena was created with `flags::no_clear`.
+     * @details Reads the type-erased header of the newest push, so it needs neither the type
+     * nor the element count. It runs the destructor recorded in that header (every element,
+     * in order, for an array) when the type has a non-trivial one, then zeroes the reclaimed
+     * bytes, header included, unless the arena was created with `flags::no_clear`.
      */
     void pop() noexcept;
 
-    /** @return Number of pushes @ref pop can still rewind through. */
+    /** @return Number of pushes still in the arena, i.e. how many times @ref pop can be called. */
     std::size_t push_depth() const noexcept;
+
+    /**
+     * @brief Store @p value in the 8 user-defined header bytes of the most recent push.
+     * @details Every header starts with `0`. Read it back with @ref user_data or through an
+     * iterator's @ref metadata. Does nothing if the arena has nothing pushed.
+     */
+    void set_user_data(std::uint64_t value) noexcept;
+
+    /** @return The user-defined header bytes of the most recent push, or `0` if nothing is pushed. */
+    std::uint64_t user_data() const noexcept;
+
+    /** @brief Forward (oldest to newest) iterator over every push, without knowing their types. */
+    [[nodiscard]] untyped_iterator iterator() noexcept { return untyped_iterator{ m_impl, false }; }
+
+    /** @brief Reverse (newest to oldest) iterator over every push, without knowing their types. */
+    [[nodiscard]] untyped_iterator reverse_iterator() noexcept { return untyped_iterator{ m_impl, true }; }
+
+#ifdef ENGRAM_HAS_RTTI
+    /** @brief Forward iterator over the pushes of `T` only, matched by RTTI type name. */
+    template <typename T>
+    [[nodiscard]] typed_iterator<T> iterator() noexcept { return typed_iterator<T>{ iterator() }; }
+
+    /** @brief Reverse iterator over the pushes of `T` only, matched by RTTI type name. */
+    template <typename T>
+    [[nodiscard]] typed_iterator<T> reverse_iterator() noexcept { return typed_iterator<T>{ reverse_iterator() }; }
+#endif
 
 #endif
 

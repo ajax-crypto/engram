@@ -1,7 +1,7 @@
 // Tests for ENGRAM_ENABLE_DIAGNOSTICS (header + source build only): the
-// push_array/push_string overwrite canary, the push/pop depth balance counter,
-// and the RTTI type/size check pop<T>/pop_array<T>/pop_string run against what
-// was actually pushed.
+// push_array/push_string overwrite canary, the push/pop balance check, and (with the
+// metadata headers, which are on by default) the type/size check pop<T>/pop_array<T>/
+// pop_string run against the header of what was actually pushed.
 //
 // Every test here is a happy-path: push and pop stay balanced and typed calls
 // always match what was pushed. The library aborts via assert() on a genuine
@@ -118,8 +118,14 @@ TEST(OverwriteDetection, ReservationGrowsByTheGuardSize)
 
     auto span = a.push_array<std::byte>(16);
 
-    // 16 data bytes + 4 guard bytes, rounded up to the max-align quantum.
-    UNSIGNED_LONGS_EQUAL(aligned(16 + 4), before - a.remaining());
+#ifdef ENGRAM_ENABLE_METADATA
+    auto header = a.iterator().peek().header_size;
+#else
+    constexpr std::size_t header = 0;
+#endif
+
+    // 16 data bytes + 4 guard bytes, rounded up to the max-align quantum, behind any header.
+    UNSIGNED_LONGS_EQUAL(header + aligned(16 + 4), before - a.remaining());
     a.pop_array(span);
 }
 
@@ -181,19 +187,48 @@ TEST(PushPopBalance, NestedPushesPopInReverseOrder)
     a.pop<int>();
 }
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-TEST(PushPopBalance, UntypedPopAlsoCountsAgainstTheDepth)
+#ifdef ENGRAM_ENABLE_METADATA
+TEST(PushPopBalance, UntypedPopAlsoBalances)
 {
     auto a = arena::heap(4096);
-    a.push<int>(7);
+    (void)a.push<int>(7);
 
-    a.pop();   // untyped pop() has no type to check, but still balances the depth
+    a.pop();   // untyped pop() has no type to check, but still balances the arena
+}
+
+// The canary bytes after an array or string are part of its block, so the iterators
+// have to step over them to land on the next header.
+TEST(PushPopBalance, IteratorsStepOverTheCanaryBytes)
+{
+    auto a = arena::heap(4096);
+    (void)a.push<int>(1);
+    auto span = a.push_array<short>(5);
+    auto str = a.push_string(std::string_view{ "engram" });
+    (void)a.push<int>(2);
+
+    auto forward = a.iterator();
+    LONGS_EQUAL(1, forward.next<int>());
+    UNSIGNED_LONGS_EQUAL(5, forward.next_array<short>().size());
+    UNSIGNED_LONGS_EQUAL(6, forward.next_array<char>().size());
+    LONGS_EQUAL(2, forward.next<int>());
+    CHECK_FALSE(forward.has_next());
+
+    auto reverse = a.reverse_iterator();
+    LONGS_EQUAL(2, reverse.next<int>());
+    UNSIGNED_LONGS_EQUAL(6, reverse.next_array<char>().size());
+    UNSIGNED_LONGS_EQUAL(5, reverse.next_array<short>().size());
+    LONGS_EQUAL(1, reverse.next<int>());
+
+    a.pop<int>();
+    a.pop_string(str);
+    a.pop_array(span);
+    a.pop<int>();
 }
 #endif
 
 // ---------------------------------------------------------------------------
-// RTTI type/size validation: pop<T>/pop_array<T>/pop_string check the template
-// type against what push<T>/push_array<T>/push_string recorded.
+// Type/size validation: with the metadata headers, pop<T>/pop_array<T>/pop_string
+// check the template type against the header push<T>/push_array<T>/push_string wrote.
 // ---------------------------------------------------------------------------
 TEST_GROUP(TypeValidation)
 {
@@ -218,6 +253,17 @@ TEST(TypeValidation, PopStringWithTheSameCharTypeSucceeds)
     auto a = arena::heap(4096);
     auto str = a.push_string(std::string_view{ "hi" });
     a.pop_string(str);
+}
+
+TEST(TypeValidation, NestedClassTypesPopInReverseOrder)
+{
+    auto a = arena::heap(4096);
+    auto& fragile = a.push<Fragile>(3);
+    auto many = a.push_array<Fragile>(2, 4);
+    (void)fragile;
+
+    a.pop_array(many);
+    a.pop<Fragile>();
 }
 
 #endif // ENGRAM_ENABLE_DIAGNOSTICS

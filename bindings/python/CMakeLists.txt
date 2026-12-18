@@ -27,10 +27,11 @@ if(ENGRAM_DISABLE_SAVE_RESTORE)
     target_compile_definitions(_engram PRIVATE ENGRAM_DISABLE_SAVE_RESTORE)
 endif()
 
-# Optional: add the untyped Arena.pop() and Arena.push_depth.
-option(ENGRAM_TRACK_TYPE_SIZE "Record every push so an untyped pop() can rewind it." OFF)
-if(ENGRAM_TRACK_TYPE_SIZE)
-    target_compile_definitions(_engram PRIVATE ENGRAM_TRACK_TYPE_SIZE)
+# Optional: drop the metadata header written before every push. Arena.pop() and
+# Arena.push_depth disappear with it.
+option(ENGRAM_DISABLE_METADATA "Do not store a metadata header in the arena before every push." OFF)
+if(ENGRAM_DISABLE_METADATA)
+    target_compile_definitions(_engram PRIVATE ENGRAM_DISABLE_METADATA)
 endif()
 
 # Optional: record where each arena was created, exposed as Arena.origin. The site

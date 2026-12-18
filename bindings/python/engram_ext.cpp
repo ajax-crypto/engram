@@ -246,10 +246,10 @@ PYBIND11_MODULE(_engram, m)
         .def_property_readonly("save_depth", &arena::save_depth,
                                "Number of save points currently pending.")
 #endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
+#ifdef ENGRAM_ENABLE_METADATA
         .def("pop", [](arena& a) { a.pop(); },
-             "Release the most recent push, whatever it was. Runs no destructors and "
-             "zeroes the reclaimed bytes unless the arena was created with flags.no_clear.")
+             "Release the most recent push, whatever it was. Zeroes the reclaimed bytes "
+             "(header included) unless the arena was created with flags.no_clear.")
         .def_property_readonly("push_depth", &arena::push_depth,
                                "Number of pushes pop() can still rewind through.")
 #endif

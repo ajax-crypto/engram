@@ -20,7 +20,7 @@ targets with no OS or heap. See
   - [Growing an arena](#growing-an-arena)
 - [Using an Arena](#using-an-arena)
   - [Popping by handle](#popping-by-handle)
-  - [Untyped `pop()`](#untyped-pop)
+  - [Metadata, untyped `pop()` and iterators](#metadata-untyped-pop-and-iterators)
   - [Multi-dimensional arrays (`std::mdspan`)](#multi-dimensional-arrays-stdmdspan)
   - [Introspection Helpers](#introspection-helpers)
   - [Save & Restore (scoped rewind)](#save--restore-scoped-rewind)
@@ -452,38 +452,115 @@ and fixed-extent spans (`std::span<float, 256>`), which the plain `pop_array(spa
 overload cannot deduce. You still have to call it in LIFO order — the arena does not
 check that the handle you pass is really on top.
 
-### Untyped `pop()`
+### Metadata, untyped `pop()` and iterators
 
-Define `ENGRAM_TRACK_TYPE_SIZE` and the arena records the pointer and offset of **every**
-push in a fixed array of `ENGRAM_MAX_PUSH_DEPTH` (default 32) entries. That buys
-you an untyped `pop()` that needs no type, no count, and no span:
+> Header + source only. The single header keeps its older `ENGRAM_TRACK_TYPE_SIZE`
+> untyped `pop()` — see [Freestanding single header](#freestanding-single-header).
+
+Every push is preceded, **inside the arena**, by a small header describing it. This is
+on by default; define `ENGRAM_DISABLE_METADATA` (or `ENGRAM_MINIMAL`) for the bare
+layout, where a push costs exactly its payload — see [Turning it off](#turning-it-off).
+Nothing is kept on the side: there is no record array and
+no depth limit, and `save` / `restore` need to remember nothing extra, since the
+headers sit in the very memory being rewound. The header (with `S` =
+`ENGRAM_METADATA_SIZE_BYTES`, 4 by default) holds:
+
+| Bytes | Field                                                                                  |
+| ----- | -------------------------------------------------------------------------------------- |
+| 2     | Header size in bytes, padding included                                                 |
+| 2     | Flag bits: `1` array, `2` has destructor, `4` has type name, `8` string; the rest are reserved |
+| `S`   | Payload size in bytes                                                                  |
+| `S`   | Offset of the previous header (all ones for the first)                                 |
+| 8     | User-defined data (starts at 0; see `set_user_data`)                                   |
+| `S`   | Element count — `push_array` / `push_md_array` / `push_string` only                    |
+| 8     | Destructor thunk — non-trivially destructible types only                               |
+| n     | NUL-terminated `typeid(T).name()` — only with RTTI                                     |
+
+The header is padded to the maximum fundamental alignment, so the payload keeps the
+alignment it always had; an `int` push costs a 32-byte header on x64. Define
+`ENGRAM_METADATA_SIZE_BYTES` as `8` for arenas of 4 GiB or more: a push whose size or
+offset does not fit the fields fails like an exhausted reservation (an empty result,
+`arena_error::alloc_failed`). Offsets are logical, spanning every region of a growable
+arena, so the chain stays valid across [growth](#growing-an-arena). RTTI is detected
+(`-fno-rtti`, `/GR-`) or switched off with `ENGRAM_DISABLE_RTTI`, which leaves the type
+name out and the typed iterators unavailable.
+
+**Untyped `pop()`.** The newest header tells the arena everything a pop needs, so no
+type, count or span has to be passed:
 
 ```cpp
-auto xs = a.push_array<float>(256);
-auto sv = a.push_string("hello");
+auto nodes = a.push_array<Node>(256);
+auto name  = a.push_string("hello");
 
 a.pop();                            // drops the string
-a.pop();                            // drops the array
+a.pop();                            // runs ~Node on all 256 elements, then drops the array
 ```
 
-Because `pop()` does not know the type, it **runs no destructors** — it rewinds the
-offset and, unless the arena was created with `flags::no_clear`, zeroes the bytes it
-reclaimed. Use it for trivially destructible data; keep the typed `pop`,
-`pop_array`, and `pop_string` for anything with a destructor. The two styles
-interoperate freely: typed pops retire their record too, so the stacks stay in step.
+It runs the stored destructor (every element, in order, for an array), then zeroes the
+bytes it reclaimed — header included — unless the arena was created with
+`flags::no_clear`. `push_depth()` is the number of pushes still in the arena. Typed and
+untyped pops interoperate freely.
 
-`push_depth()` reports how many records are live. A push that would exceed
-`ENGRAM_MAX_PUSH_DEPTH` fails like any other exhausted reservation — it returns
-nothing and sets `arena_error::alloc_failed` — rather than losing the record. Raise
-the macro if you nest deeper:
+**User data.** Eight bytes of every header are yours. `set_user_data` tags the most
+recent push (it does nothing on an empty arena) and `user_data()` reads it back:
 
 ```cpp
-#define ENGRAM_MAX_PUSH_DEPTH 128
-#define ENGRAM_TRACK_TYPE_SIZE
-#include <engram.h>
+auto& job = a.push<Job>();
+a.set_user_data(job_id);            // tags the Job just pushed
+auto id = a.user_data();            // the newest push's tag
 ```
 
-`reset()` and `restore()` rewind the record stack along with everything else.
+**Iterators.** `arena::iterator()` walks the pushes oldest to newest and
+`arena::reverse_iterator()` newest to oldest, using only the headers — no types needed:
+
+```cpp
+for (auto it = a.iterator(); it.has_next(); )
+{
+    auto& first = it.next<int>();            // T&, then moves to the next push
+    auto  nodes = it.next_array<Node>();     // a std::span over an array push
+}
+```
+
+`has_next()` says whether the next `next` / `next_array` / `skip` will succeed;
+`next` past the end aborts, like `push<T>` on an exhausted arena, since a `T&` cannot
+report failure. Which `T` to ask for is up to you — `next<T>` on an array push hands back
+its first element. `peek()` returns an `engram::metadata` (`data`, `size`, `count`,
+`header_size`, `user_data`, `type_name`, `is_array`, `is_string`, `has_destructor`)
+for the push `next` would return, and `skip()` moves past it unread.
+
+With RTTI, `arena::iterator<T>()` and `arena::reverse_iterator<T>()` return a
+`typed_iterator<T>` that visits only the pushes whose recorded type name matches `T`
+(arrays and strings of `T` included — `peek().is_array` tells them apart):
+
+```cpp
+for (auto it = a.iterator<Node>(); it.has_next(); )
+    visit(it.next());                        // Node&, other types skipped
+```
+
+An iterator is a snapshot of a position: pushing, popping, `restore` or `reset` while
+one is live invalidates it. A pop that follows it undoes it for good: the iterator
+stops (`has_next()` turns `false`) rather than reading freed memory, but it is not
+guaranteed to notice every kind of invalidation, so take a fresh one after changing the
+arena. Iteration covers every region of a [growable arena](#growing-an-arena).
+
+#### Turning it off
+
+The headers cost memory: 20 bytes per push before the optional fields, padded to the
+maximum alignment (an `int` push takes a 32-byte header on x64), so `used()` and
+`remaining()` count them. Define `ENGRAM_DISABLE_METADATA` (CMake: `-DENGRAM_DISABLE_METADATA=ON`)
+before including `engram.h` **and** when compiling `engram.cpp` to get the bare layout back:
+
+- `arena::pop()`, `push_depth()`, `set_user_data()` / `user_data()`, `iterator()` and
+  `reverse_iterator()` do not exist, and calls to them stop compiling.
+- A push costs exactly its payload, and `pop_array(n)` / `pop_string(view)` rewind by
+  the size **you** pass. With headers on, a pop reclaims the most recent push whole, whatever
+  size it was given (`ENGRAM_ENABLE_DIAGNOSTICS` asserts that the type and size match).
+- `ENGRAM_ENABLE_DIAGNOSTICS` falls back to balancing pushes and pops by the live allocation
+  count, and no longer checks types.
+
+`ENGRAM_MINIMAL` implies `ENGRAM_DISABLE_METADATA`. The decision has to be the same in
+every translation unit and in `engram.cpp`, since it changes what `arena`'s methods mean;
+the CMake option and a `CMAKE_CXX_FLAGS` define both apply to everything.
 
 ### Multi-dimensional arrays (`std::mdspan`)
 
@@ -971,14 +1048,14 @@ a.pop_array(span);     // assert() fires here instead of at some unrelated later
 ```
 
 > Header + source only, below — `freestanding/engram.h` only gets the overwrite
-> canary; the push/pop depth and RTTI checks need the PIMPL build.
+> canary; the push/pop balance and type checks need the PIMPL build.
 
-**Push/pop depth balance.** Every `push`/`push_array`/`push_string` records an
-entry on an internal stack; every `pop`/`pop_array`/`pop_string` (typed or, under
-`ENGRAM_TRACK_TYPE_SIZE`, the untyped `pop()`) consumes one. Popping with nothing
-left on that stack `assert()`s in the pop call, and destroying an arena that still
-has entries on it `assert()`s in the destructor — both mean a push was never
-matched by a pop:
+**Push/pop balance.** Popping with nothing pushed `assert()`s in the pop call, and
+destroying an arena that still holds pushes `assert()`s in the destructor — both mean a
+push was never matched by a pop. Nothing extra is stored for this: with the default
+[metadata headers](#metadata-untyped-pop-and-iterators) it reads the header chain, and
+under `ENGRAM_DISABLE_METADATA` the live allocation count (`count()`, so it needs
+`ENGRAM_DISABLE_TRACKING` off):
 
 ```cpp
 {
@@ -987,12 +1064,12 @@ matched by a pop:
 }   // assert() here: `a`'s destructor runs with an unpopped push
 ```
 
-**RTTI type check.** `push<T>`/`push_array<T>`/`push_string` additionally record
-`typeid(T).name()` and `sizeof(T)` alongside each depth entry; the corresponding
-`pop<T>`/`pop_array<T>`/`pop_string` compares the template type you call it with
-against what was actually pushed and `assert()`s on a mismatch. This catches
-popping through a handle of the wrong type (or size) rather than reading whatever
-destructor the wrong `T` happens to have:
+**Type and size check** (needs the metadata headers, i.e. not `ENGRAM_DISABLE_METADATA`).
+The header `push<T>`/`push_array<T>`/`push_string` write holds `typeid(T).name()` and the
+payload size; the corresponding `pop<T>`/`pop_array<T>`/`pop_string` compares the template
+type you call it with against that header and `assert()`s on a mismatch. This catches popping
+through a handle of the wrong type (or size) rather than running whatever destructor the
+wrong `T` happens to have. The name check is skipped when RTTI is unavailable:
 
 ```cpp
 a.push<int>(5);
@@ -1221,8 +1298,9 @@ Need heap arenas or a vendor/device backend? Use the
 [header + source build](#choosing-a-layout-single-header-vs-header--source) instead.
 
 **What you keep:** stack and adopted arenas, and every arena feature built on
-them — `push` / `push_array` / `push_string`, the matching `pop`s (including
-`ENGRAM_TRACK_TYPE_SIZE`), `save` / `restore`, `reset`, `slice`, `partition`, `data`, and all the
+them — `push` / `push_array` / `push_string`, the matching `pop`s (including the untyped
+`pop()` under `ENGRAM_TRACK_TYPE_SIZE`, which the header + source build replaced with its
+default metadata headers), `save` / `restore`, `reset`, `slice`, `partition`, `data`, and all the
 introspection accessors. `ENGRAM_STACK_ARENA` works unchanged; the size check
 uses `ENGRAM_FREESTANDING_STACKSZ` instead of asking the OS.
 
@@ -1300,7 +1378,7 @@ cmake -S . -B build -DENGRAM_MINIMAL=ON
 | `push` / `push_array` / `push_string` and every `pop` | Allocation tracking (`count`, `total` read 0) |
 | `reset`, `data`, and the error accessors | `get_pmr_resource` and `<memory_resource>`     |
 | One native GPU backend per platform      | Every other vendor backend                     |
-| Cache and page prefetch                  | The untyped `pop()` (`ENGRAM_TRACK_TYPE_SIZE`)        |
+| Cache and page prefetch                  | Metadata headers, the untyped `pop()` and the iterators (`ENGRAM_DISABLE_METADATA`) |
 
 The surviving backend is the one that ships with the platform: **DX12** on Windows,
 **Metal** on Apple, **Vulkan** on Linux. The first two are already on by default;
@@ -1326,9 +1404,10 @@ applied to the `engram` target, so anything linking `engram::engram` inherits it
 | `ENGRAM_MINIMAL`           | `OFF`   | Trim to heap + the platform's native GPU backend; see [Build profiles](#build-profiles). |
 | `ENGRAM_DISABLE_PMR`       | `OFF`   | Drop `get_pmr_resource` and the `<memory_resource>` include.              |
 | `ENGRAM_DISABLE_SAVE_RESTORE` | `OFF` | Drop `save` / `restore` / `save_depth` and the save-point stack.          |
-| `ENGRAM_TRACK_TYPE_SIZE`          | `OFF`   | Record every push so an untyped `pop()` can rewind it.                    |
+| `ENGRAM_TRACK_TYPE_SIZE`   | `OFF`   | Single-header build only: record every push so an untyped `pop()` can rewind it. Rejected by CMake with the header + source build. |
+| `ENGRAM_DISABLE_METADATA`  | `OFF`   | Header + source build only: `ON` drops the header the arena stores before every push, and with it the untyped `pop()` and the iterators; see [Metadata](#metadata-untyped-pop-and-iterators). |
 | `ENGRAM_ENABLE_SOURCE_INFO`| `OFF`   | Record each arena's creation site; on automatically in `_DEBUG` builds.   |
-| `ENGRAM_ENABLE_DIAGNOSTICS`| `OFF`   | Also needs `_DEBUG`. Overwrite canary everywhere; push/pop depth balance and RTTI type checks in the header + source build. |
+| `ENGRAM_ENABLE_DIAGNOSTICS`| `OFF`   | Also needs `_DEBUG`. Overwrite canary everywhere; push/pop balance checks in the header + source build, plus type/size checks unless `ENGRAM_DISABLE_METADATA` is set. |
 | `ENGRAM_ENABLE_VULKAN`     | `OFF`   | Vulkan device memory.                                                     |
 | `ENGRAM_ENABLE_DX12`       | `OFF`   | DirectX 12 (Windows).                                                     |
 | `ENGRAM_ENABLE_CUDA`       | `OFF`   | NVIDIA CUDA.                                                              |
@@ -1359,7 +1438,7 @@ can be set either way; the rest are compiler defines.
 
 | Macro                       | Purpose                                                                 |
 | --------------------------- | ----------------------------------------------------------------------- |
-| `ENGRAM_MINIMAL`            | Heap + one native GPU backend, nothing else. Implies `ENGRAM_DISABLE_PMR`, `ENGRAM_DISABLE_TRACKING`, `ENGRAM_DISABLE_SAVE_RESTORE`, `ENGRAM_MASK_EXCEPTIONS`; switches `ENGRAM_TRACK_TYPE_SIZE` and the non-native backends off. |
+| `ENGRAM_MINIMAL`            | Heap + one native GPU backend, nothing else. Implies `ENGRAM_DISABLE_PMR`, `ENGRAM_DISABLE_TRACKING`, `ENGRAM_DISABLE_SAVE_RESTORE`, `ENGRAM_MASK_EXCEPTIONS`, `ENGRAM_DISABLE_METADATA`; switches the non-native backends off. |
 | `ENGRAM_ALL`                | The opposite: turn on every backend the platform supports.               |
 | `ENGRAM_ENABLE_FREESTANDING`| No OS, heap, PMR or vendor runtime. Always on in the single header; not available in the header + source build. |
 | `ENGRAM_ENABLE_FSEXTRA`     | Bring `warm_cache` back into a freestanding build.                       |
@@ -1371,19 +1450,22 @@ can be set either way; the rest are compiler defines.
 | `ENGRAM_DISABLE_PMR`         | off     | Drop `get_pmr_resource` and the `<memory_resource>` include.          |
 | `ENGRAM_DISABLE_SAVE_RESTORE`| off     | Drop `save` / `restore` / `save_depth` and the save-point stack.      |
 | `ENGRAM_DISABLE_TRACKING`    | off     | Stop counting allocations; `count()` and `total()` stay but read 0.   |
-| `ENGRAM_TRACK_TYPE_SIZE`            | off     | Record every push so an untyped `pop()` can rewind it.                |
+| `ENGRAM_TRACK_TYPE_SIZE`     | off     | Single header only: record every push so an untyped `pop()` can rewind it. The header + source build rejects it: its metadata headers (on by default) provide the untyped `pop()`. |
+| `ENGRAM_DISABLE_METADATA`    | off     | Header + source only. Metadata is on by default: a header (size, previous-header offset, user data, array count, destructor, type name) is stored in the arena before every push, which provides the untyped `pop()`, `push_depth()`, `set_user_data` / `user_data` and the iterators. Define this to drop it all and get the bare layout back. Must match between `engram.cpp` and every includer. |
+| `ENGRAM_ENABLE_METADATA`     | derived | Set by `engram.h` itself unless `ENGRAM_DISABLE_METADATA` (or `ENGRAM_MINIMAL`) says otherwise; test it to see whether the metadata API exists. |
+| `ENGRAM_DISABLE_RTTI`        | off     | Leave the type name out of the metadata headers and drop the typed iterators. Implied when the compiler has RTTI off. |
 | `ENGRAM_ENABLE_SOURCE_INFO`  | on in `_DEBUG` | Record each arena's creation site, readable via `origin()`.    |
 | `ENGRAM_DISABLE_SOURCE_INFO` | off     | Suppress the automatic `_DEBUG` enablement above.                     |
 | `ENGRAM_MASK_EXCEPTIONS`     | off     | Swallow exceptions from element constructors and destructors instead of propagating them. No-op when the compiler has exceptions disabled. |
-| `ENGRAM_ENABLE_DIAGNOSTICS`    | off     | Requires `_DEBUG` too. Canary-guards `push_array`/`push_string` (both builds); in the header + source build, also tracks push/pop depth balance (`assert`s on an over-pop or a non-empty arena at destruction) and records/checks `typeid(T)` + `sizeof(T)` so `pop<T>`/`pop_array<T>`/`pop_string` `assert` on a type mismatch. |
+| `ENGRAM_ENABLE_DIAGNOSTICS`    | off     | Requires `_DEBUG` too. Canary-guards `push_array`/`push_string` (both builds); in the header + source build, also `assert`s on an over-pop or a non-empty arena at destruction and, with the metadata headers, on a `pop<T>`/`pop_array<T>`/`pop_string` whose type or size does not match the header of what was pushed. |
 
 **Sizes and tunables.**
 
 | Macro                        | Default   | Purpose                                                     |
 | ---------------------------- | --------- | ----------------------------------------------------------- |
 | `ENGRAM_MAX_SAVE_STACKSZ`    | `32`      | Save points held per arena. 16 bytes each, inline.           |
-| `ENGRAM_MAX_PUSH_DEPTH`      | `32`      | Push records per arena under `ENGRAM_TRACK_TYPE_SIZE`. 16 bytes each. |
-| `ENGRAM_MAX_DIAG_DEPTH`      | `64`      | Push records per arena under `ENGRAM_ENABLE_DIAGNOSTICS` (header + source build only). |
+| `ENGRAM_METADATA_SIZE_BYTES` | `4`       | Width of the size fields in a metadata header (payload size, previous-header offset, array count): `4` or `8`. The layout code lives in `engram.cpp`, so define it there too (a `CMAKE_CXX_FLAGS` define covers both). |
+| `ENGRAM_MAX_PUSH_DEPTH`      | `32`      | Single header only: push records per arena under `ENGRAM_TRACK_TYPE_SIZE`. 16 bytes each. |
 | `ENGRAM_FREESTANDING_STACKSZ`| `65536`   | Stack budget `ENGRAM_STACK_ARENA` is checked against when there is no OS to ask. |
 | `ENGRAM_FALLBACK_PAGESZ`     | `4096`    | Page size assumed when the OS query fails.                   |
 | `ENGRAM_CACHELINE_SZ`        | `64`      | Bytes covered per prefetch instruction in `warm_cache`.      |
@@ -1423,9 +1505,9 @@ cmake --build build
 cmake -S . -B build -DCMAKE_CXX_STANDARD=23
 cmake --build build
 
-# Debug build with creation-site tracking and the easy-pop helpers.
+# Debug build with creation-site tracking and diagnostics (metadata headers are on by default).
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
-                    -DENGRAM_ENABLE_SOURCE_INFO=ON -DENGRAM_TRACK_TYPE_SIZE=ON
+                    -DENGRAM_ENABLE_SOURCE_INFO=ON -DENGRAM_ENABLE_DIAGNOSTICS=ON
 cmake --build build
 
 # Smallest possible arena: heap plus the platform's native GPU backend.
@@ -1516,10 +1598,11 @@ The single header is freestanding-only, so it is covered solely by
 
 | Test file                                                    | Build under test                                       |
 | ------------------------------------------------------------ | ------------------------------------------------------ |
-| [`tests/test_hcpp.cpp`](tests/test_hcpp.cpp)                 | `src/engram.h` + `src/engram.cpp` (PIMPL), built plain, with `ENGRAM_MASK_EXCEPTIONS`, with `ENGRAM_ENABLE_SOURCE_INFO`, with `ENGRAM_TRACK_TYPE_SIZE`, and once as C++23 |
-| [`tests/test_diagnostics.cpp`](tests/test_diagnostics.cpp)   | `src/engram.h` + `src/engram.cpp` with `ENGRAM_ENABLE_DIAGNOSTICS`, plus once each with `ENGRAM_MASK_EXCEPTIONS` and `ENGRAM_TRACK_TYPE_SIZE` added |
+| [`tests/test_hcpp.cpp`](tests/test_hcpp.cpp)                 | `src/engram.h` + `src/engram.cpp` (PIMPL), built plain (metadata headers on), with `ENGRAM_MASK_EXCEPTIONS`, with `ENGRAM_ENABLE_SOURCE_INFO`, with `ENGRAM_DISABLE_METADATA` (the bare layout), and once as C++23. Byte-count expectations are header-aware, so they hold in both layouts |
+| [`tests/test_metadata.cpp`](tests/test_metadata.cpp)         | `src/engram.h` + `src/engram.cpp` with the default metadata headers, plus once each with `ENGRAM_MASK_EXCEPTIONS`, 8-byte size fields (`ENGRAM_METADATA_SIZE_BYTES=8`), `ENGRAM_DISABLE_TRACKING` + `ENGRAM_DISABLE_SAVE_RESTORE`, and `ENGRAM_DISABLE_RTTI` — five targets |
+| [`tests/test_diagnostics.cpp`](tests/test_diagnostics.cpp)   | `src/engram.h` + `src/engram.cpp` with `ENGRAM_ENABLE_DIAGNOSTICS`, plus once each with `ENGRAM_MASK_EXCEPTIONS` and `ENGRAM_DISABLE_METADATA` added |
 | [`tests/test_freestanding.cpp`](tests/test_freestanding.cpp) | `freestanding/engram.h`, built with `ENGRAM_ENABLE_FSEXTRA`, and with `ENGRAM_ENABLE_DIAGNOSTICS` — three targets |
-| [`tests/test_profiles.cpp`](tests/test_profiles.cpp)         | `src/engram.h` + `src/engram.cpp` with `ENGRAM_DISABLE_SAVE_RESTORE`, and again with `ENGRAM_MINIMAL` — two targets |
+| [`tests/test_profiles.cpp`](tests/test_profiles.cpp)         | `src/engram.h` + `src/engram.cpp` with `ENGRAM_DISABLE_SAVE_RESTORE` (metadata on by default), and again with `ENGRAM_MINIMAL` (also asked for `ENGRAM_ENABLE_METADATA`, which it must override) — two targets |
 | [`tests/test_vendor_linux.cpp`](tests/test_vendor_linux.cpp) | Header + source against the real SDK headers for each Linux backend that could be resolved — compile-only |
 
 #### Vendor conformance (Linux)
@@ -1562,8 +1645,15 @@ reporting, element construction, push/pop and array/string round-trips (includin
 destructor calls, alignment, allocation counting and exhaustion), the dispatching
 `pop(el)` overload, slices,
 save/restore, `push_md_array` shape/layout/initialization, creation-site capture,
-the untyped `pop()` under `ENGRAM_TRACK_TYPE_SIZE` (rewind, zeroing, record-stack bounds,
-and the interplay with typed pops, `reset` and `restore`), the advisory
+the metadata headers (documented layout, previous-header chain, alignment, the untyped
+`pop()` and its destructor / zeroing behaviour, user data, `restore` unwinding the header
+chain), and the iterators: forward, reverse and typed iteration are checked after every
+step of a deterministic randomized model (mixed scalars, arrays, strings and
+non-trivially-destructible types, untyped pops, user-data tags, save/restore pairs) against a
+reference list — order, payload addresses, sizes, counts, flags, user data, type names and
+stored values — on flat, growable (tiny regions and a custom growth policy), adopted
+(misaligned), stack and sliced arenas, alongside targeted tests for type matching by name rather
+than size, iterator copies, moved-from arenas, nested arenas and region boundaries, the advisory
 `warm_cache` / `prefetch` helpers,
 and both exception policies — rollback-and-rethrow by default, truncated spans and
 swallowed destructors under `ENGRAM_MASK_EXCEPTIONS`. The freestanding suite additionally
@@ -1651,7 +1741,8 @@ caller's C++ stack frame, which has no meaning from Python.
 `-DENGRAM_DISABLE_TRACKING=ON` (CMake) to drop them, after which both always read `0`.
 The extension follows the same feature macros as the library:
 `-DENGRAM_DISABLE_SAVE_RESTORE=ON` removes `save` / `restore` / `save_depth`,
-`-DENGRAM_TRACK_TYPE_SIZE=ON` adds an untyped `pop()` and `push_depth`, and
+`-DENGRAM_DISABLE_METADATA=ON` removes the untyped `pop()` and `push_depth` (they come
+with the metadata headers, which are on by default), and
 `-DENGRAM_ENABLE_SOURCE_INFO=ON` adds `origin` as a `(file, line, function)` tuple —
 though the site it records is inside the bindings, not the calling Python frame.
 

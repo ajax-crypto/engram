@@ -242,6 +242,11 @@ typedef enum { MTLResourceStorageModeShared = 0 << 4 } MTLResourceOptions;
 
 namespace engram {
 
+#ifdef ENGRAM_ENABLE_METADATA
+// "No header": nothing is pushed, or an iterator is exhausted.
+static constexpr std::size_t k_no_header = static_cast<std::size_t>(-1);
+#endif
+
 // ---------------------------------------------------------------------------
 // PIMPL storage: all arena state lives here. The header only forward-declares
 // this type, so no allocation details leak to consumers.
@@ -282,29 +287,13 @@ struct impl_data
     std::optional<std::pmr::monotonic_buffer_resource> m_pmr = std::nullopt;
 #endif
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    // One entry per push so pop() can rewind without being told what was pushed.
-    struct push_record
-    {
-        impl_data* region;
-        std::byte* ptr;
-        std::size_t offset;
-    };
-    std::array<push_record, ENGRAM_MAX_PUSH_DEPTH> m_push_records{};
-    std::size_t m_push_depth = 0;
-#endif
-
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    // One entry per outstanding push: lets pop<T>/pop_array<T>/pop_string validate
-    // the type (RTTI) and size against what was pushed, and gives push/pop and the
-    // destructor a depth to assert an imbalance against.
-    struct diag_record
-    {
-        const char* type_name;
-        std::size_t type_size;
-    };
-    std::array<diag_record, ENGRAM_MAX_DIAG_DEPTH> m_diag_records{};
-    std::size_t m_diag_depth = 0;
+#ifdef ENGRAM_ENABLE_METADATA
+    // Head only. Logical offset (spanning every region, as offset_of() uses) of the newest
+    // push's header, or k_no_header when nothing is pushed; the headers chain back from it
+    // through their previous-header offsets. Together with m_depth this is all the state the
+    // in-arena metadata needs, so save points never have to remember anything for it.
+    std::size_t m_last_header = k_no_header;
+    std::size_t m_depth = 0;
 #endif
 
 #ifndef ENGRAM_DISABLE_SAVE_RESTORE
@@ -315,12 +304,6 @@ struct impl_data
         std::size_t offset;
 #ifndef ENGRAM_DISABLE_TRACKING
         std::size_t count;
-#endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-        std::size_t push_depth;
-#endif
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-        std::size_t diag_depth;
 #endif
     };
     std::array<save_point, ENGRAM_MAX_SAVE_STACKSZ> m_save_stack{};
@@ -785,11 +768,219 @@ static impl_data* grow_region(impl_data& head, std::size_t rounded)
     if (region_flags & engram::flags::commit)
         memset(region->m_ptr, 0, new_size);
 
+    // Splice in front of any drained regions still linked behind the one that was dropped,
+    // rather than overwriting the link and orphaning them.
     region->m_prev = tail;
+    region->m_next = tail->m_next;
+    if (tail->m_next)
+        tail->m_next->m_prev = region;
     tail->m_next = region;
     head.m_tail = region;
     return region;
 }
+
+#ifdef ENGRAM_ENABLE_METADATA
+// ---------------------------------------------------------------------------
+// In-arena metadata (ENGRAM_ENABLE_METADATA). Every push is laid out as
+//
+//   [ header | payload | pad ]
+//
+// all of it one max-aligned bump reservation, so a push never straddles two regions
+// and the payload keeps its alignment. The header, with S = ENGRAM_METADATA_SIZE_BYTES:
+//
+//   offset  size  field
+//   0       2     header size in bytes, padding included (the payload starts that far in)
+//   2       2     flags (detail::header_flags)
+//   4       S     payload size in bytes
+//   4+S     S     logical offset of the previous header (all ones for the first)
+//   4+2S    8     user-defined data
+//   then, each only when its flag says so, in this order:
+//           S     element count                    (header_flags::array)
+//           8     destructor thunk                 (header_flags::destructor)
+//           n     NUL-terminated RTTI type name    (header_flags::type_name)
+//   ...     pad   up to a multiple of alignof(std::max_align_t)
+//
+// "Logical offset" is region base + offset within the region, exactly what offset_of()
+// reports, so the previous-header links stay valid across a growable arena's regions.
+// Fields are moved with memcpy since only the header's start is aligned.
+// ---------------------------------------------------------------------------
+static constexpr std::size_t k_meta_sz = ENGRAM_METADATA_SIZE_BYTES;
+using meta_size_t = std::conditional_t<k_meta_sz == 8, std::uint64_t, std::uint32_t>;
+static constexpr meta_size_t k_meta_none = static_cast<meta_size_t>(-1);
+
+static constexpr std::size_t k_off_data = 4;
+static constexpr std::size_t k_off_prev = k_off_data + k_meta_sz;
+static constexpr std::size_t k_off_user = k_off_prev + k_meta_sz;
+static constexpr std::size_t k_off_opt  = k_off_user + 8;   // first optional field
+
+static_assert(sizeof(void (*)(void*, std::size_t)) <= 8, "engram: the destructor thunk has to fit its 8-byte header slot");
+
+static constexpr std::size_t align_max(std::size_t n)
+{
+    constexpr std::size_t A = alignof(std::max_align_t);
+    return (n + (A - 1)) & ~(A - 1);
+}
+
+template <typename V>
+static V load_field(const std::byte* ptr)
+{
+    V value;
+    std::memcpy(&value, ptr, sizeof(V));
+    return value;
+}
+
+template <typename V>
+static void store_field(std::byte* ptr, V value)
+{
+    std::memcpy(ptr, &value, sizeof(V));
+}
+
+// A header, decoded.
+struct header_fields
+{
+    std::uint16_t size = 0;
+    std::uint16_t flags = 0;
+    std::size_t data_size = 0;
+    std::size_t prev = k_no_header;
+    std::size_t count = 1;
+    std::uint64_t user = 0;
+    void (*destroy)(void*, std::size_t) = nullptr;
+    const char* name = nullptr;
+};
+
+static header_fields read_header(const std::byte* hdr)
+{
+    header_fields h;
+    h.size = load_field<std::uint16_t>(hdr);
+    h.flags = load_field<std::uint16_t>(hdr + 2);
+    h.data_size = load_field<meta_size_t>(hdr + k_off_data);
+    auto prev = load_field<meta_size_t>(hdr + k_off_prev);
+    h.prev = prev == k_meta_none ? k_no_header : static_cast<std::size_t>(prev);
+    h.user = load_field<std::uint64_t>(hdr + k_off_user);
+
+    auto* opt = hdr + k_off_opt;
+    if (h.flags & detail::header_flags::array)
+    {
+        h.count = static_cast<std::size_t>(load_field<meta_size_t>(opt));
+        opt += k_meta_sz;
+    }
+    if (h.flags & detail::header_flags::destructor)
+    {
+        auto slot = load_field<std::uint64_t>(opt);
+        std::memcpy(&h.destroy, &slot, sizeof(h.destroy));
+        opt += 8;
+    }
+    if (h.flags & detail::header_flags::type_name)
+        h.name = reinterpret_cast<const char*>(opt);
+    return h;
+}
+
+// Header size (padded) for what `info` describes, and the flags it will carry. The size
+// field is 16 bits, so a type name that would not fit is left out rather than truncated.
+static std::size_t header_layout(const detail::push_info& info, std::uint16_t& flags)
+{
+    flags = info.kind;
+    std::size_t bytes = k_off_opt;
+    if (flags & detail::header_flags::array)
+        bytes += k_meta_sz;
+    if (info.destroy)
+    {
+        flags |= detail::header_flags::destructor;
+        bytes += 8;
+    }
+    if (info.type_name)
+    {
+        auto name_bytes = std::strlen(info.type_name) + 1;
+        if (align_max(bytes + name_bytes) <= 0xFFFF)
+        {
+            flags |= detail::header_flags::type_name;
+            bytes += name_bytes;
+        }
+    }
+    return align_max(bytes);
+}
+
+static void write_header(std::byte* hdr, std::size_t header_size, std::uint16_t flags,
+    const detail::push_info& info, std::size_t prev)
+{
+    std::memset(hdr, 0, header_size);
+    store_field<std::uint16_t>(hdr, static_cast<std::uint16_t>(header_size));
+    store_field<std::uint16_t>(hdr + 2, flags);
+    store_field<meta_size_t>(hdr + k_off_data, static_cast<meta_size_t>(info.data_size));
+    store_field<meta_size_t>(hdr + k_off_prev, prev == k_no_header ? k_meta_none : static_cast<meta_size_t>(prev));
+
+    auto* opt = hdr + k_off_opt;
+    if (flags & detail::header_flags::array)
+    {
+        store_field<meta_size_t>(opt, static_cast<meta_size_t>(info.count));
+        opt += k_meta_sz;
+    }
+    if (flags & detail::header_flags::destructor)
+    {
+        std::uint64_t slot = 0;
+        std::memcpy(&slot, &info.destroy, sizeof(info.destroy));
+        store_field<std::uint64_t>(opt, slot);
+        opt += 8;
+    }
+    if (flags & detail::header_flags::type_name)
+        std::memcpy(opt, info.type_name, std::strlen(info.type_name) + 1);
+}
+
+// Bytes a push occupies, header included: how far the next header is from this one.
+static std::size_t block_extent(const header_fields& h)
+{
+    auto reserved = h.data_size + ((h.flags & detail::header_flags::array) ? detail::overwrite_guard_sz : 0);
+    return h.size + align_max(reserved);
+}
+
+// Logical offset of `region`'s first byte.
+static std::size_t region_base(const impl_data& head, const impl_data* region)
+{
+    std::size_t base = 0;
+    for (auto* r = &head; r != region; r = r->m_next)
+        base += r->m_size;
+    return base;
+}
+
+// Header of the newest push; its region is returned through `region`, its position in it
+// through `local`. Only call with something pushed.
+static std::byte* last_header(impl_data& head, impl_data*& region, std::size_t& local)
+{
+    local = head.m_last_header;
+    region = locate_region(head, local);
+    return region->m_ptr + local;
+}
+
+// restore() rewound the head to logical offset `limit`: forget every push whose header
+// sat at or beyond it. Done before the rewound bytes are zeroed, while they can still be read.
+#ifndef ENGRAM_DISABLE_SAVE_RESTORE
+static void unlink_headers_from(impl_data& head, std::size_t limit)
+{
+    while (head.m_last_header != k_no_header && head.m_last_header >= limit)
+    {
+        impl_data* region = nullptr;
+        std::size_t local = 0;
+        head.m_last_header = read_header(last_header(head, region, local)).prev;
+        --head.m_depth;
+    }
+}
+#endif
+
+static metadata make_metadata(std::byte* hdr, const header_fields& h)
+{
+    metadata m;
+    m.data = hdr + h.size;
+    m.size = h.data_size;
+    m.count = h.count;
+    m.header_size = h.size;
+    m.user_data = h.user;
+    m.type_name = h.name;
+    m.is_array = (h.flags & detail::header_flags::array) != 0;
+    m.is_string = (h.flags & detail::header_flags::string) != 0;
+    m.has_destructor = h.destroy != nullptr;
+    return m;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // General-purpose (backend-agnostic) prefetch helpers.
@@ -1181,21 +1372,7 @@ std::byte* arena::reserve(std::size_t bytes, bool countable)
         }
     }
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    // A full record stack fails the reservation rather than losing the record pop()
-    // would need.
-    if (countable && head.m_push_depth >= head.m_push_records.size())
-    {
-        head.m_error = arena_error::alloc_failed;
-        return nullptr;
-    }
-#endif
-
     auto slot = region->m_ptr + region->m_offset;
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    if (countable)
-        head.m_push_records[head.m_push_depth++] = { region, slot, region->m_offset };
-#endif
     region->m_offset += rounded;
     if (region->m_offset > region->m_high_water)
         region->m_high_water = region->m_offset;
@@ -1205,8 +1382,7 @@ std::byte* arena::reserve(std::size_t bytes, bool countable)
         head.m_count++;
         head.m_total++;
     }
-#endif
-#if defined(ENGRAM_DISABLE_TRACKING) && !defined(ENGRAM_TRACK_TYPE_SIZE)
+#else
     (void)countable;
 #endif
     return slot;
@@ -1231,71 +1407,219 @@ std::byte* arena::unreserve(std::size_t bytes, bool countable)
 #ifndef ENGRAM_DISABLE_TRACKING
     if (countable)
         --head.m_count;
-#endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    if (countable && head.m_push_depth > 0)
-        --head.m_push_depth;
-#endif
-#if defined(ENGRAM_DISABLE_TRACKING) && !defined(ENGRAM_TRACK_TYPE_SIZE)
+#else
     (void)countable;
 #endif
     return region->m_ptr + region->m_offset;
 }
 
-#ifdef ENGRAM_TRACK_TYPE_SIZE
+std::byte* arena::reserve_block([[maybe_unused]] std::size_t bytes, [[maybe_unused]] const detail::push_info& info)
+{
+#ifdef ENGRAM_ENABLE_METADATA
+    assert(m_impl && "engram: cannot allocate from a moved-from arena");
+    auto& head = *m_impl;
+
+    // Sizes that do not fit the header's size fields are refused (define
+    // ENGRAM_METADATA_SIZE_BYTES as 8 for arenas that big).
+    if (info.data_size >= k_meta_none || info.count >= k_meta_none)
+    {
+        head.m_error = arena_error::alloc_failed;
+        return nullptr;
+    }
+
+    std::uint16_t flags = 0;
+    const auto header_size = header_layout(info, flags);
+    const auto total = header_size + align_up_max(bytes);
+
+    auto* block = reserve(total, true);
+    if (!block)
+        return nullptr;
+
+    // reserve() leaves the region it took the block from as the active one.
+    auto* region = head.m_tail;
+    const auto logical = region_base(head, region) + static_cast<std::size_t>(block - region->m_ptr);
+    if (logical >= k_meta_none)
+    {
+        unreserve(total, true);
+        head.m_error = arena_error::alloc_failed;
+        return nullptr;
+    }
+
+    write_header(block, header_size, flags, info, head.m_last_header);
+    head.m_last_header = logical;
+    ++head.m_depth;
+    return block + header_size;
+#else
+    return reserve(bytes, true);
+#endif
+}
+
+std::byte* arena::release_block([[maybe_unused]] std::size_t bytes, [[maybe_unused]] const detail::push_info& info)
+{
+#ifdef ENGRAM_ENABLE_METADATA
+    auto& head = *m_impl;
+    assert(head.m_last_header != k_no_header && "engram: pop with nothing pushed (imbalanced pop)");
+    if (head.m_last_header == k_no_header)
+        return head.m_ptr;
+
+    impl_data* region = nullptr;
+    std::size_t local = 0;
+    auto* block = last_header(head, region, local);
+    const auto h = read_header(block);
+
+#ifdef ENGRAM_ENABLE_DIAGNOSTICS
+    assert((!info.type_name || !h.name || std::strcmp(info.type_name, h.name) == 0) &&
+        "engram: pop<T> type does not match the type that was pushed");
+    assert(h.data_size == info.data_size && "engram: pop<T> size does not match the type that was pushed");
+#endif
+
+    region->m_offset = local;
+    head.m_tail = region;
+    head.m_last_header = h.prev;
+    --head.m_depth;
+#ifndef ENGRAM_DISABLE_TRACKING
+    --head.m_count;
+#endif
+    return block + h.size;
+#else
+    return unreserve(bytes, true);
+#endif
+}
+
+#ifdef ENGRAM_ENABLE_METADATA
+void arena::trim_block(std::size_t count, std::size_t size) noexcept
+{
+    impl_data* region = nullptr;
+    std::size_t local = 0;
+    auto* block = last_header(*m_impl, region, local);
+
+    // Only push_array / push_md_array get here, and their headers carry a count right
+    // after the fixed fields.
+    store_field<meta_size_t>(block + k_off_data, static_cast<meta_size_t>(size));
+    store_field<meta_size_t>(block + k_off_opt, static_cast<meta_size_t>(count));
+}
+
 void arena::pop() noexcept
 {
     auto& head = *m_impl;
-    assert(head.m_push_depth > 0 && "engram: pop() with nothing pushed");
-    if (head.m_push_depth == 0)
+    assert(head.m_last_header != k_no_header && "engram: pop() with nothing pushed");
+    if (head.m_last_header == k_no_header)
         return;
 
-    ENGRAM_DIAG_POP_UNTYPED();
+    impl_data* region = nullptr;
+    std::size_t local = 0;
+    auto* block = last_header(head, region, local);
+    const auto h = read_header(block);
 
-    const auto& record = head.m_push_records[--head.m_push_depth];
-    auto* region = record.region;
-    assert(region && record.ptr == region->m_ptr + record.offset);
+    if (h.destroy)
+        h.destroy(block + h.size, h.count);
 
     // Device storage may not be addressable from the host, so never memset it here.
-    if (region->m_ptr && head.m_clear_on_free && (head.m_type != memory_source::custom) && (region->m_offset > record.offset))
-        memset(region->m_ptr + record.offset, 0, region->m_offset - record.offset);
+    if (region->m_ptr && head.m_clear_on_free && (head.m_type != memory_source::custom) && (region->m_offset > local))
+        memset(block, 0, region->m_offset - local);
 
-    region->m_offset = record.offset;
+    region->m_offset = local;
     head.m_tail = region;
+    head.m_last_header = h.prev;
+    --head.m_depth;
 #ifndef ENGRAM_DISABLE_TRACKING
     if (head.m_count > 0)
         --head.m_count;
 #endif
 }
 
-std::size_t arena::push_depth() const noexcept { return m_impl ? m_impl->m_push_depth : 0; }
-#endif
+std::size_t arena::push_depth() const noexcept { return m_impl ? m_impl->m_depth : 0; }
 
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-void arena::diag_push_record(const char* type_name, std::size_t type_size)
+void arena::set_user_data(std::uint64_t value) noexcept
 {
-    auto& d = *m_impl;
-    if (d.m_diag_depth < d.m_diag_records.size())
-        d.m_diag_records[d.m_diag_depth] = { type_name, type_size };
-    ++d.m_diag_depth;
-}
-
-void arena::diag_pop_record(const char* type_name, std::size_t type_size)
-{
-    auto& d = *m_impl;
-    assert(d.m_diag_depth > 0 && "engram: pop with nothing pushed (imbalanced pop)");
-    if (d.m_diag_depth == 0)
+    if (!m_impl || m_impl->m_last_header == k_no_header)
         return;
 
-    --d.m_diag_depth;
-    if (type_name && d.m_diag_depth < d.m_diag_records.size())
+    impl_data* region = nullptr;
+    std::size_t local = 0;
+    store_field<std::uint64_t>(last_header(*m_impl, region, local) + k_off_user, value);
+}
+
+std::uint64_t arena::user_data() const noexcept
+{
+    if (!m_impl || m_impl->m_last_header == k_no_header)
+        return 0;
+
+    impl_data* region = nullptr;
+    std::size_t local = 0;
+    return load_field<std::uint64_t>(last_header(*m_impl, region, local) + k_off_user);
+}
+
+// ---------------------------------------------------------------------------
+// Iteration over the headers (untyped_iterator; typed_iterator is built on it).
+// ---------------------------------------------------------------------------
+untyped_iterator::untyped_iterator(impl_data* impl, bool reverse) noexcept
+    : m_impl(impl), m_reverse(reverse)
+{
+    if (!impl || impl->m_last_header == k_no_header)
+        return;
+
+    if (reverse)
     {
-        const auto& record = d.m_diag_records[d.m_diag_depth];
-        assert((!record.type_name || std::strcmp(record.type_name, type_name) == 0) &&
-            "engram: pop<T> type does not match the type that was pushed");
-        assert(record.type_size == type_size &&
-            "engram: pop<T> size does not match the type that was pushed");
+        m_pos = impl->m_last_header;
+        return;
     }
+
+    // The first header is at the start of the first region that holds anything: a push too
+    // big for an empty first region lands in a later one.
+    auto* region = impl;
+    while (region && region->m_offset == 0)
+        region = region->m_next;
+    m_pos = region ? region_base(*impl, region) : k_no_header;
+}
+
+bool untyped_iterator::has_next() const noexcept
+{
+    // m_pos beyond the newest header means pops/restores have invalidated this iterator.
+    return m_impl && m_pos != k_no_header && m_impl->m_last_header != k_no_header && m_pos <= m_impl->m_last_header;
+}
+
+metadata untyped_iterator::peek() const noexcept
+{
+    if (!has_next())
+        return {};
+
+    std::size_t local = m_pos;
+    auto* region = locate_region(*m_impl, local);
+    auto* block = region->m_ptr + local;
+    return make_metadata(block, read_header(block));
+}
+
+void untyped_iterator::skip() noexcept { take(nullptr); }
+
+std::byte* untyped_iterator::take(metadata* out) noexcept
+{
+    if (!has_next())
+        return nullptr;
+
+    auto& head = *m_impl;
+    std::size_t local = m_pos;
+    auto* region = locate_region(head, local);
+    auto* block = region->m_ptr + local;
+    const auto h = read_header(block);
+    if (out)
+        *out = make_metadata(block, h);
+
+    if (m_reverse)
+        m_pos = h.prev;
+    else if (m_pos == head.m_last_header)
+        m_pos = k_no_header;
+    else if (local + block_extent(h) < region->m_offset)
+        m_pos += block_extent(h);
+    else
+    {
+        // This region is used up: the next push is the first one in the next region that holds any.
+        auto* next = region->m_next;
+        while (next && next->m_offset == 0)
+            next = next->m_next;
+        m_pos = next ? region_base(head, next) : k_no_header;
+    }
+    return block + h.size;
 }
 #endif
 
@@ -1419,7 +1743,11 @@ arena::~arena()
 
     auto& d = *m_impl;
 #ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    assert(d.m_diag_depth == 0 && "engram: arena destroyed with unpopped pushes (imbalanced pop)");
+#ifdef ENGRAM_ENABLE_METADATA
+    assert(d.m_last_header == k_no_header && "engram: arena destroyed with unpopped pushes (imbalanced pop)");
+#elif !defined(ENGRAM_DISABLE_TRACKING)
+    assert(d.m_count == 0 && "engram: arena destroyed with unpopped pushes (imbalanced pop)");
+#endif
 #endif
     switch (d.m_type)
     {
@@ -1476,11 +1804,9 @@ void arena::reset() noexcept
 #ifndef ENGRAM_DISABLE_TRACKING
     head.m_count = 0;
 #endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    head.m_push_depth = 0;
-#endif
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    head.m_diag_depth = 0;
+#ifdef ENGRAM_ENABLE_METADATA
+    head.m_last_header = k_no_header;
+    head.m_depth = 0;
 #endif
 #ifndef ENGRAM_DISABLE_SAVE_RESTORE
     head.m_save_stacksz = 0;
@@ -1503,12 +1829,6 @@ bool arena::save() noexcept
 #ifndef ENGRAM_DISABLE_TRACKING
     sp.count = head.m_count;
 #endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    sp.push_depth = head.m_push_depth;
-#endif
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    sp.diag_depth = head.m_diag_depth;
-#endif
     return true;
 }
 
@@ -1520,6 +1840,12 @@ bool arena::restore() noexcept
 
     const auto& sp = head.m_save_stack[--head.m_save_stacksz];
     auto* region = sp.region;
+
+#ifdef ENGRAM_ENABLE_METADATA
+    // The headers live in the memory being rewound, so the only thing left to fix up is the
+    // chain's tail; it walks back over the pushes made since the save, before they are zeroed.
+    unlink_headers_from(head, region_base(head, region) + sp.offset);
+#endif
 
     // Abandon anything pushed into regions grown after this save point, so they're
     // available for the next growth to reuse instead of allocating again.
@@ -1534,12 +1860,6 @@ bool arena::restore() noexcept
     head.m_tail = region;
 #ifndef ENGRAM_DISABLE_TRACKING
     head.m_count = sp.count;
-#endif
-#ifdef ENGRAM_TRACK_TYPE_SIZE
-    head.m_push_depth = sp.push_depth;
-#endif
-#ifdef ENGRAM_ENABLE_DIAGNOSTICS
-    head.m_diag_depth = sp.diag_depth;
 #endif
     return true;
 }
