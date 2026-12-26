@@ -53,6 +53,7 @@ targets with no OS or heap. See
   - [Locking pages into RAM](#locking-pages-into-ram)
 - [Tests](#tests)
   - [Vendor conformance (Linux)](#vendor-conformance-linux)
+- [C API](#c-api)
 - [Python bindings](#python-bindings)
 - [License](#license)
 
@@ -1664,6 +1665,54 @@ macros it promises and keeps exactly one native backend, and re-runs the core
 allocation behaviour to prove the trimmed build still works. Real vendor
 runtimes (CUDA, Vulkan, DX12, …) are out of scope — they need device handles no
 CI machine is guaranteed to have.
+
+## C API
+
+A pure-C ABI wrapper for the hosted header + source build lives in
+[`src/engram_c.h`](src/engram_c.h) and [`src/engram_c.cpp`](src/engram_c.cpp).
+All functions are `extern "C"`, accept and return only C types, and never let
+C++ exceptions escape across the boundary.
+
+`src/engram_c.cpp` is compiled into the `engram` static library automatically
+when `ENGRAM_SINGLE_HEADER` is `OFF`. Compile C callers with the same
+feature-selection macros (`ENGRAM_MINIMAL`, `ENGRAM_DISABLE_METADATA`,
+`ENGRAM_DISABLE_SAVE_RESTORE`, `ENGRAM_DISABLE_TRACKING`,
+`ENGRAM_ENABLE_SOURCE_INFO`, …) used to build the library.
+
+```c
+#include "engram_c.h"
+#include <stdalign.h>
+
+engram_arena* a = engram_arena_heap(1024 * 1024, false, alignof(max_align_t), -1);
+if (!engram_arena_is_valid(a)) {
+    /* inspect engram_arena_error(a) */
+    engram_arena_destroy(a);
+    return 1;
+}
+
+void* buf = engram_arena_push_bytes(a, 256);
+engram_string_view s = engram_arena_push_string(a, "hello");
+
+#ifdef ENGRAM_ENABLE_METADATA
+engram_arena_pop(a);   /* untyped LIFO pop */
+engram_arena_pop(a);
+#else
+engram_arena_pop_string(a, s);
+engram_arena_pop_bytes(a, 256);
+#endif
+
+engram_arena_destroy(a);
+```
+
+Ownership rules:
+- Every non-`NULL` `engram_arena*` returned by a factory or `engram_arena_slice`
+  (and every handle passed to an `engram_partition_fn` callback) must be
+  released with `engram_arena_destroy`. For adopted, stack-wrapped, and sliced
+  arenas this releases only the wrapper handle, leaving the backing storage
+  intact.
+- Every non-`NULL` `engram_iterator*` returned by `engram_arena_iterator` or
+  `engram_arena_reverse_iterator` must be released with
+  `engram_iterator_destroy` before its arena is destroyed.
 
 ## Python bindings
 

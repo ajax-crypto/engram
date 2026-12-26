@@ -183,6 +183,41 @@ engram_add_test(engram_test_freestanding_diagnostics
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../freestanding
     DEFINES  ENGRAM_ENABLE_FREESTANDING ENGRAM_ENABLE_DIAGNOSTICS)
 
+# ---------------------------------------------------------------------------
+# Pure C API tests: compiled as C11 against src/engram_c.h and linked with
+# src/engram_c.cpp + src/engram.cpp (no CppUTest dependency).
+# ---------------------------------------------------------------------------
+enable_language(C)
+
+function(engram_add_c_test name)
+    cmake_parse_arguments(ARG "" "" "DEFINES" ${ARGN})
+
+    add_executable(${name}
+        test_c_api.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram_c.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/engram.cpp)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_compile_definitions(${name} PRIVATE ${ARG_DEFINES})
+    set_source_files_properties(test_c_api.c PROPERTIES LANGUAGE C)
+    target_compile_features(${name} PRIVATE c_std_11 cxx_std_20)
+    target_link_libraries(${name} PRIVATE ${ENGRAM_HOSTED_LIBS})
+
+    if(MSVC)
+        target_compile_options(${name} PRIVATE /W4)
+    else()
+        target_compile_options(${name} PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+engram_add_c_test(engram_test_c_api DEFINES ${ENGRAM_DEFINITIONS})
+engram_add_c_test(engram_test_c_api_nometadata DEFINES ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_METADATA)
+engram_add_c_test(engram_test_c_api_nosave DEFINES ${ENGRAM_DEFINITIONS} ENGRAM_DISABLE_SAVE_RESTORE)
+engram_add_c_test(engram_test_c_api_srcinfo DEFINES ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_SOURCE_INFO)
+engram_add_c_test(engram_test_c_api_diagnostics DEFINES ${ENGRAM_DEFINITIONS} ENGRAM_ENABLE_DIAGNOSTICS)
+engram_add_c_test(engram_test_c_api_minimal DEFINES ENGRAM_MINIMAL)
+
 # push_md_array switches itself on when the standard library has <mdspan>, so the
 # only thing needed to cover it is a C++23 build of the same suite.
 include(CheckIncludeFileCXX)

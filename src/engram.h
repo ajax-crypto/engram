@@ -59,6 +59,7 @@
 #undef ENGRAM_ENABLE_DIAGNOSTICS
 #endif
 
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -393,6 +394,8 @@ struct push_info
 struct push_info {};
 #endif
 
+struct vlist_access;
+
 } // namespace detail
 
 /** @brief Opaque implementation storage (PIMPL); the full definition lives in engram.cpp. */
@@ -700,6 +703,8 @@ private:
     // (defined in engram.cpp). Used by `partition`, which growable arenas don't support
     // since their regions aren't one contiguous block.
     bool is_growable() const noexcept;
+
+    friend struct detail::vlist_access;
 
 public:
 	
@@ -1346,6 +1351,19 @@ public:
         return true;
     }
 };
+
+namespace detail
+{
+// va_list counterparts to create_custom_va / sync_va / prefetch_va, defined in engram.cpp
+// so the C API wrapper (engram_c.cpp) can forward variadic backend calls without
+// duplicating vendor headers or va_arg parsing.
+struct vlist_access
+{
+    static arena create_custom(std::size_t size, custom type, int32_t flags, std::size_t provided, std::va_list args);
+    static bool sync(arena& a, std::size_t provided, std::va_list args);
+    static bool prefetch(arena& a, std::size_t provided, std::va_list args);
+};
+} // namespace detail
 
 } // namespace engram
 
