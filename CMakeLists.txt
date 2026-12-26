@@ -99,7 +99,7 @@ if(ENGRAM_SINGLE_HEADER)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/freestanding>
         $<INSTALL_INTERFACE:include>)
 else()
-    add_library(engram STATIC src/engram.cpp)
+    add_library(engram STATIC src/engram.cpp src/engram_c.cpp)
     set(ENGRAM_SCOPE PUBLIC)
     target_include_directories(engram PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>

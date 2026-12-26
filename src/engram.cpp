@@ -1124,15 +1124,14 @@ arena arena::heapfile(std::size_t size, std::string_view name, std::size_t align
 }
 #endif
 
-arena arena::create_custom_va(std::size_t size, custom type, int32_t flags, std::size_t provided, ...)
+arena detail::vlist_access::create_custom(std::size_t size, custom type, int32_t flags, std::size_t provided, std::va_list args)
 {
     arena result;
     auto& d = *result.m_impl;
     d.m_type = memory_source::custom;
     d.m_size = size;
-
-    va_list args;
-    va_start(args, provided);
+    (void)provided;
+    (void)args;
 
     switch (type)
     {
@@ -1281,6 +1280,14 @@ arena arena::create_custom_va(std::size_t size, custom type, int32_t flags, std:
         default: break;
     }
 
+    return result;
+}
+
+arena arena::create_custom_va(std::size_t size, custom type, int32_t flags, std::size_t provided, ...)
+{
+    va_list args;
+    va_start(args, provided);
+    auto result = detail::vlist_access::create_custom(size, type, flags, provided, args);
     va_end(args);
     return result;
 }
@@ -1886,19 +1893,16 @@ void arena::unpin()
     }
 }
 
-bool arena::sync_va(std::size_t provided, ...)
+bool detail::vlist_access::sync(arena& a, std::size_t provided, std::va_list args)
 {
-    auto& d = *m_impl;
-    va_list args;
+    auto& d = *a.m_impl;
     bool ok = false;
     (void)d;
     (void)provided;
 #ifdef ENGRAM_ENABLE_XDNA
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_xdna))
     {
-        va_start(args, provided);
         bool host_to_device = va_arg(args, int) != 0;
-        va_end(args);
 
         auto it = vendor::xdna_buffer_mapping.find(d.m_ptr);
         if (it != vendor::xdna_buffer_mapping.end())
@@ -1933,9 +1937,7 @@ bool arena::sync_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_OPENCL
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_opencl))
     {
-        va_start(args, provided);
         cl_command_queue queue = va_arg(args, cl_command_queue);
-        va_end(args);
 
         if (queue)
             ok = clFinish(queue) == CL_SUCCESS;
@@ -1944,10 +1946,8 @@ bool arena::sync_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_PMDK
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_pmdk))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         auto it = vendor::pmdk_map_info.find(d.m_ptr);
@@ -1971,19 +1971,25 @@ bool arena::sync_va(std::size_t provided, ...)
     return ok;
 }
 
-bool arena::prefetch_va(std::size_t provided, ...)
+bool arena::sync_va(std::size_t provided, ...)
 {
-    auto& d = *m_impl;
     va_list args;
+    va_start(args, provided);
+    bool ok = detail::vlist_access::sync(*this, provided, args);
+    va_end(args);
+    return ok;
+}
+
+bool detail::vlist_access::prefetch(arena& a, std::size_t provided, std::va_list args)
+{
+    auto& d = *a.m_impl;
     bool ok = false;
     (void)provided;
 
     if (d.m_ptr && d.m_type == memory_source::heap)
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t size = va_arg(args, std::size_t);
-        va_end(args);
 
         auto local_start = start;
         auto* region = locate_region(d, local_start);
@@ -1994,11 +2000,9 @@ bool arena::prefetch_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_CUDA
     if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_cuda))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
         int device = va_arg(args, int);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         ok = cudaMemPrefetchAsync(d.m_ptr + start, end - start, device) == cudaSuccess;
@@ -2007,11 +2011,9 @@ bool arena::prefetch_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_ROCM
     if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_rocm))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
         int device = va_arg(args, int);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         ok = hipMemPrefetchAsync(d.m_ptr + start, end - start, device) == hipSuccess;
@@ -2020,10 +2022,8 @@ bool arena::prefetch_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_SYCL
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_sycl))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         auto it = vendor::sycl_mem_info_map.find(d.m_ptr);
@@ -2042,11 +2042,9 @@ bool arena::prefetch_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_OPENCL
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_opencl))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
         cl_command_queue queue = va_arg(args, cl_command_queue);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         if (queue)
@@ -2060,10 +2058,8 @@ bool arena::prefetch_va(std::size_t provided, ...)
 #ifdef ENGRAM_ENABLE_RDMA
     if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_rdma))
     {
-        va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
         std::size_t end = va_arg(args, std::size_t);
-        va_end(args);
 
         assert(start <= end && end <= d.m_size);
         auto it = vendor::rdma_mr_map.find(d.m_ptr);
@@ -2079,6 +2075,15 @@ bool arena::prefetch_va(std::size_t provided, ...)
     }
 #endif
     (void)args;
+    return ok;
+}
+
+bool arena::prefetch_va(std::size_t provided, ...)
+{
+    va_list args;
+    va_start(args, provided);
+    bool ok = detail::vlist_access::prefetch(*this, provided, args);
+    va_end(args);
     return ok;
 }
 
