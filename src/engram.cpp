@@ -214,6 +214,7 @@ inline void prefetch_hint(const void* addr, int rw, int locality)
 #endif
 
 #if __APPLE__
+#include <mach/vm_statistics.h>
 #ifdef ENGRAM_METAL_CPP
 #ifdef ENGRAM_METAL_PRIVATE_IMPL
 #define NS_PRIVATE_IMPLEMENTATION
@@ -314,7 +315,7 @@ struct impl_data
     std::source_location m_origin{};
 #endif
 
-	void* m_extra = nullptr;
+    void (*m_extra)(impl_data&) = nullptr;
     bool m_use_sys_free = false;
     bool m_clear_on_free = true;
     bool m_is_managed = false;  
@@ -467,15 +468,19 @@ static void allocate_dmabuf(impl_data& arena, int deviceFd, int32_t flags);
 
 static std::size_t get_total_stack_space()
 {
-	pthread_attr_t attr;
-    void *stack_base;
-    std::size_t stack_size;
+#ifdef __APPLE__
+    return pthread_get_stacksize_np(pthread_self());
+#else
+    pthread_attr_t attr;
+    void* stack_base = nullptr;
+    std::size_t stack_size = 0;
 
     pthread_getattr_np(pthread_self(), &attr);
     pthread_attr_getstack(&attr, &stack_base, &stack_size);
     pthread_attr_destroy(&attr);
-	
-	return stack_size;
+
+    return stack_size;
+#endif
 }
 
 static std::size_t get_page_size()
@@ -519,9 +524,9 @@ static std::pair<std::byte*, bool> heap_allocate_impl(std::size_t size, int32_t 
 #else
             MAP_ANONYMOUS | 
 #endif
-#if defined(BSD)
+#if defined(BSD) && defined(MAP_ALIGNED_SUPER)
             (contiguous ? MAP_ALIGNED_SUPER : 0) | 
-#elif __linux__
+#elif defined(__linux__)
             (contiguous ? MAP_HUGETLB : 0) | 
 #else
             0 |
@@ -1764,7 +1769,7 @@ arena::~arena()
             }
             break;
         case memory_source::external: break;
-        case memory_source::custom: if (d.m_extra) ((void(*)(impl_data&))d.m_extra)(d); break;
+        case memory_source::custom: if (d.m_extra) d.m_extra(d); break;
     }
 
     delete m_impl;
@@ -1894,7 +1899,7 @@ bool arena::sync_va(std::size_t provided, ...)
     (void)d;
     (void)provided;
 #ifdef ENGRAM_ENABLE_XDNA
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_xdna))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_xdna))
     {
         va_start(args, provided);
         bool host_to_device = va_arg(args, int) != 0;
@@ -1907,15 +1912,15 @@ bool arena::sync_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_CUDA
-    if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_cuda))
+    if (d.m_ptr && d.m_is_managed && (d.m_extra == &vendor::free_cuda))
         ok = cudaDeviceSynchronize() == cudaSuccess;
 #endif
 #ifdef ENGRAM_ENABLE_ROCM
-    if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_rocm))
+    if (d.m_ptr && d.m_is_managed && (d.m_extra == &vendor::free_rocm))
         ok = hipDeviceSynchronize() == hipSuccess;
 #endif
 #ifdef ENGRAM_ENABLE_SYCL
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_sycl))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_sycl))
     {
         auto it = vendor::sycl_mem_info_map.find(d.m_ptr);
         if (it != vendor::sycl_mem_info_map.end())
@@ -1931,7 +1936,7 @@ bool arena::sync_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_OPENCL
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_opencl))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_opencl))
     {
         va_start(args, provided);
         cl_command_queue queue = va_arg(args, cl_command_queue);
@@ -1942,7 +1947,7 @@ bool arena::sync_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_PMDK
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_pmdk))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_pmdk))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -1964,7 +1969,7 @@ bool arena::sync_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_GPUDIRECT
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_gpudirect))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_gpudirect))
         ok = cudaDeviceSynchronize() == cudaSuccess;
 #endif
     (void)args;
@@ -1992,7 +1997,7 @@ bool arena::prefetch_va(std::size_t provided, ...)
         ok = region ? engram::prefetch(region->m_ptr + local_start, size) : false;
     }
 #ifdef ENGRAM_ENABLE_CUDA
-    if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_cuda))
+    if (d.m_ptr && d.m_is_managed && (d.m_extra == &vendor::free_cuda))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -2005,7 +2010,7 @@ bool arena::prefetch_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_ROCM
-    if (d.m_ptr && d.m_is_managed && (d.m_extra == (void*)&vendor::free_rocm))
+    if (d.m_ptr && d.m_is_managed && (d.m_extra == &vendor::free_rocm))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -2018,7 +2023,7 @@ bool arena::prefetch_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_SYCL
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_sycl))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_sycl))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -2040,7 +2045,7 @@ bool arena::prefetch_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_OPENCL
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_opencl))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_opencl))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -2058,7 +2063,7 @@ bool arena::prefetch_va(std::size_t provided, ...)
     }
 #endif
 #ifdef ENGRAM_ENABLE_RDMA
-    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == (void*)&vendor::free_rdma))
+    if (d.m_ptr && (d.m_type == memory_source::custom) && (d.m_extra == &vendor::free_rdma))
     {
         va_start(args, provided);
         std::size_t start = va_arg(args, std::size_t);
@@ -2164,6 +2169,7 @@ static inline std::unordered_map<std::byte*, std::pair<id, id>> metal_mem_info_m
 void free_metal(impl_data& arena)
 {
     if (arena.m_ptr)
+    {
         if (arena.m_type == memory_source::custom)
         {
             auto it = metal_mem_info_map.find(arena.m_ptr);
@@ -2176,6 +2182,7 @@ void free_metal(impl_data& arena)
         }
         else
             heap_free(arena);
+    }
 }
 
 void allocate_metal(impl_data& arena, id device, int32_t flags)
